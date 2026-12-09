@@ -80,6 +80,7 @@ TICKER_GROUPS = {
 TICK_FLAT = {f"{g} · {n}": s for g, d in TICKER_GROUPS.items() for n, s in d.items()}
 CUSTOM_LABEL = "Custom ticker"
 RATIO_LABEL = "Custom ratio (ticker 1 / ticker 2)"
+DIFF_LABEL = "Custom difference (ticker 1 − ticker 2)"
 
 
 def _norm(t):
@@ -132,9 +133,25 @@ DHAN_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv
 DHAN_API = "https://api.dhan.co/v2"
 
 
+DIFF_SEP = " - "
+
+
+def is_pair(sym: str) -> bool:
+    """Derived ticker: ratio (A/B) or difference (A - B)."""
+    return "/" in sym or DIFF_SEP in sym
+
+
+def split_pair(sym: str):
+    if DIFF_SEP in sym and "/" not in sym:
+        a, b = sym.split(DIFF_SEP, 1)
+        return a.strip(), DIFF_SEP, b.strip()
+    a, b = sym.split("/", 1)
+    return a.strip(), "/", b.strip()
+
+
 def ticker_class(sym: str) -> str:
     s = sym.upper()
-    if "/" in s:
+    if is_pair(s):
         return "ratio"
     if s in INDEX_YF or s.startswith("^"):
         return "index"
@@ -167,9 +184,21 @@ def index_name(sym: str) -> str | None:
 
 
 def default_qty(sym: str, seg: str) -> int:
+    """1 for stocks / spot / ratios; lot size for index & stock options / futures (Dhan master when reachable, else the built-in table)."""
+    if seg not in ("Index options", "Index futures", "Stocks options", "Stocks futures"):
+        return 1
     nm = index_name(sym)
-    if nm and seg in ("Index options", "Index futures"):
-        return DEFAULT_LOT.get(nm, 1)
+    if nm and nm in DEFAULT_LOT:
+        return DEFAULT_LOT[nm]
+    try:
+        m = dhan_master()
+        name = nm or sym.upper().replace(".NS", "").replace(".BO", "")
+        sub = m[(m["UNDERLYING_SYMBOL"].astype(str).str.upper() == name) & (m["INSTRUMENT"].astype(str).str.startswith(("OPT", "FUT")))]
+        lots = sub["LOT_SIZE"].dropna()
+        if len(lots):
+            return int(lots.mode().iloc[0])
+    except Exception:
+        pass
     return 1
 
 
@@ -300,7 +329,7 @@ def fetch_one(sym, tf, source, creds, span_days):
     return df, msg
 
 
-def make_ratio(d1, d2, tf):
+def make_ratio(d1, d2, tf, op="/"):
     """Ratio OHLC aligned on ticker-1 timestamps; rows where ticker-2 is stale are dropped (non-overlapping hours)."""
     tol = pd.Timedelta(minutes=max(10, 2 * TF_MIN[tf])) if TF_MIN[tf] < 1440 else pd.Timedelta(days=5)
     u = d1.index.union(d2.index)
@@ -311,7 +340,7 @@ def make_ratio(d1, d2, tf):
     d1k, d2k = d1[ok.values], d2f[ok.values]
     r = pd.DataFrame(index=d1k.index)
     for col in ["open", "high", "low", "close"]:
-        r[col] = d1k[col] / d2k[col]
+        r[col] = d1k[col] / d2k[col] if op == "/" else d1k[col] - d2k[col]
     r["high"] = r[["open", "high", "low", "close"]].max(axis=1)
     r["low"] = r[["open", "high", "low", "close"]].min(axis=1)
     r["volume"] = d1k["volume"]
@@ -321,13 +350,13 @@ def make_ratio(d1, d2, tf):
 
 def fetch_series(sym, tf, source, creds, span_days):
     """Returns (df, extras, msg). extras holds the two legs for ratio tickers."""
-    if "/" in sym:
-        a, b = [x.strip() for x in sym.split("/", 1)]
+    if is_pair(sym):
+        a, op, b = split_pair(sym)
         d1, m1 = fetch_one(a, tf, source, creds, span_days)
         d2, m2 = fetch_one(b, tf, source, creds, span_days)
         if d1 is None or d2 is None:
             return None, None, m1 or m2 or "ratio leg unavailable"
-        r, d1k, d2k = make_ratio(d1, d2, tf)
+        r, d1k, d2k = make_ratio(d1, d2, tf, op)
         if len(r) < 30:
             return None, None, f"Only {len(r)} overlapping candles between {a} and {b} for {tf} (different trading hours)"
         return r, {"t1": (a, d1k), "t2": (b, d2k)}, m1 or m2
@@ -398,6 +427,7 @@ class Ctx:
         s.l, s.c = df["low"].to_numpy(float), df["close"].to_numpy(float)
         s.v = df["volume"].to_numpy(float)
         s.oi = df["oi"].to_numpy(float) if "oi" in df else None
+        s.strat_sl, s.strat_rr = None, None       # set by strategies that supply their own SL (+ auto reward:risk target)
         s.hl2, s.hlc3 = (s.h + s.l) / 2, (s.h + s.l + s.c) / 3
         s.dates = np.array(s.t.date)
         s.swing_k = swing_k
@@ -951,6 +981,695 @@ def st_pin(X, p):
     return S(X.n, lg, sh), {}, {}
 
 
+# ----------------------------------------------------------------------------
+# Additional popular systematic strategies
+# ----------------------------------------------------------------------------
+def _hma(x, n):
+    n = max(int(n), 2)
+    return _wma(2 * _wma(x, max(n // 2, 1)) - _wma(x, n), max(int(round(math.sqrt(n))), 1))
+
+
+def _kama(x, n, fast=2, slow=30):
+    x = np.asarray(x, float)
+    out = np.full(len(x), np.nan)
+    if len(x) <= n:
+        return out
+    fa, sa = 2 / (fast + 1), 2 / (slow + 1)
+    out[n - 1] = x[n - 1]
+    for i in range(n, len(x)):
+        vol = np.abs(np.diff(x[i - n:i + 1])).sum()
+        er = abs(x[i] - x[i - n]) / vol if vol > 0 else 0.0
+        sc = (er * (fa - sa) + sa) ** 2
+        out[i] = out[i - 1] + sc * (x[i] - out[i - 1])
+    return out
+
+
+def _ha(X):
+    hc = (X.o + X.h + X.l + X.c) / 4
+    ho = np.empty(X.n)
+    ho[0] = (X.o[0] + X.c[0]) / 2
+    for i in range(1, X.n):
+        ho[i] = (ho[i - 1] + hc[i - 1]) / 2
+    return ho, np.maximum.reduce([X.h, ho, hc]), np.minimum.reduce([X.l, ho, hc]), hc
+
+
+def st_hma(X, p):
+    f, s = _hma(X.c, p["fast"]), _hma(X.c, p["slow"])
+    return S(X.n, xup(f, s), xdn(f, s)), {f"HMA {p['fast']}": (f, 1), f"HMA {p['slow']}": (s, 1)}, {"Fast − Slow": f - s}
+
+
+def st_kama(X, p):
+    k = _kama(X.c, p["n"], p["fast"], p["slow"])
+    return S(X.n, xup(X.c, k), xdn(X.c, k)), {f"KAMA {p['n']}": (k, 1)}, {"Close − KAMA": X.c - k}
+
+
+def st_ribbon(X, p):
+    lens = [max(int(round(v * p["scale"])), 1) for v in (8, 13, 21, 34, 55)]
+    em = [X.ema(n) for n in lens]
+    with np.errstate(invalid="ignore"):
+        up = np.logical_and.reduce([em[i] > em[i + 1] for i in range(4)]) & (X.c > em[0])
+        dn = np.logical_and.reduce([em[i] < em[i + 1] for i in range(4)]) & (X.c < em[0])
+    return S(X.n, first(up), first(dn)), {f"EMA {n}": (e, 1) for n, e in zip(lens, em)}, {"EMA fast − slow": em[0] - em[-1]}
+
+
+def st_tri_st(X, p):
+    trs, info = [], {}
+    for f, n in ((p["f1"], 10), (p["f2"], 11), (p["f3"], 12)):
+        ln, tr = X.st(f, n)
+        trs.append(tr)
+        info[f"Supertrend {f:g}"] = (ln, 1)
+    up, dn = (trs[0] == 1) & (trs[1] == 1) & (trs[2] == 1), (trs[0] == -1) & (trs[1] == -1) & (trs[2] == -1)
+    return S(X.n, first(up), first(dn)), info, {}
+
+
+def st_st_ema(X, p):
+    ln, tr = X.st(p["factor"], p["atr"])
+    e = X.ema(p["trend"])
+    with np.errstate(invalid="ignore"):
+        lg = (tr == 1) & (prv(tr) == -1) & (X.c > e)
+        sh = (tr == -1) & (prv(tr) == 1) & (X.c < e)
+    return S(X.n, lg, sh), {"Supertrend": (ln, 1), f"EMA {p['trend']}": (e, 1)}, {"Close − Supertrend": X.c - ln}
+
+
+def st_zscore(X, p):
+    m, sd = _roll(X.c, p["n"], "mean"), _roll(X.c, p["n"], "std")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = (X.c - m) / sd
+    return S(X.n, xup(z, -p["z"]), xdn(z, p["z"])), {"Z-score": (z, 0)}, {"Z + threshold": z + p["z"], "Z − threshold": z - p["z"]}
+
+
+def st_connors(X, p):
+    r = X.rsi(p["len"])
+    tr = X.sma(p["trend"])
+    with np.errstate(invalid="ignore"):
+        lg, sh = first((r < p["os"]) & (X.c > tr)), first((r > p["ob"]) & (X.c < tr))
+    return S(X.n, lg, sh), {f"RSI {p['len']}": (r, 0), f"SMA {p['trend']}": (tr, 1)}, {"RSI − oversold": r - p["os"]}
+
+
+def st_aroon(X, p):
+    from numpy.lib.stride_tricks import sliding_window_view as swv
+    n = int(p["n"])
+    up, dn = np.full(X.n, np.nan), np.full(X.n, np.nan)
+    if X.n > n:
+        up[n:] = 100 * (n - swv(X.h, n + 1)[:, ::-1].argmax(1)) / n
+        dn[n:] = 100 * (n - swv(X.l, n + 1)[:, ::-1].argmin(1)) / n
+    return S(X.n, xup(up, dn), xdn(up, dn)), {"Aroon up": (up, 0), "Aroon down": (dn, 0)}, {"Up − Down": up - dn}
+
+
+def st_vortex(X, p):
+    n = int(p["n"])
+    vmp, vmm = np.abs(X.h - prv(X.l)), np.abs(X.l - prv(X.h))
+    tr = pd.Series(X.tr()).rolling(n, min_periods=n).sum().to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vp, vm = pd.Series(vmp).rolling(n, min_periods=n).sum().to_numpy() / tr, pd.Series(vmm).rolling(n, min_periods=n).sum().to_numpy() / tr
+    return S(X.n, xup(vp, vm), xdn(vp, vm)), {"VI+": (vp, 0), "VI−": (vm, 0)}, {"VI+ − VI−": vp - vm}
+
+
+def st_ao(X, p):
+    ao = X.sma(p["fast"], "hl2") - X.sma(p["slow"], "hl2")
+    return S(X.n, xup(ao, 0.0), xdn(ao, 0.0)), {"Awesome Oscillator": (ao, 0)}, {"AO": ao}
+
+
+def st_trix(X, p):
+    e = pd.Series(X.c)
+    for _ in range(3):
+        e = e.ewm(span=int(p["n"]), adjust=False).mean()
+    tx = (e.pct_change() * 100).to_numpy()
+    sg = pd.Series(tx).ewm(span=int(p["sig"]), adjust=False).mean().to_numpy()
+    return S(X.n, xup(tx, sg), xdn(tx, sg)), {"TRIX": (tx, 0), "Signal": (sg, 0)}, {"TRIX − Signal": tx - sg}
+
+
+def st_willr(X, p):
+    hh, ll = X.hh(p["n"]), X.ll(p["n"])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = -100 * (hh - X.c) / (hh - ll)
+    return S(X.n, xup(w, -p["os"]), xdn(w, -p["ob"])), {"Williams %R": (w, 0)}, {"%R + oversold": w + p["os"]}
+
+
+def st_mfi(X, p):
+    if np.nansum(X.v) == 0:
+        X.warn.append("MFI Reversion needs volume data")
+        return S(X.n, False, False), {}, {}
+    m = _mfi(X, int(p["n"]))
+    return S(X.n, xup(m, p["os"]), xdn(m, p["ob"])), {"MFI": (m, 0)}, {"MFI − oversold": m - p["os"], "MFI − overbought": m - p["ob"]}
+
+
+def st_kc_revert(X, p):
+    m, a = X.ema(p["len"]), X.atr(p["atr"])
+    u, lo = m + p["mult"] * a, m - p["mult"] * a
+    return S(X.n, xup(X.c, lo), xdn(X.c, u)), {"KC upper": (u, 1), "KC mid": (m, 1), "KC lower": (lo, 1)}, \
+        {"Close − Lower": X.c - lo, "Close − Upper": X.c - u}
+
+
+def st_turtle(X, p):
+    up, dn = prv(X.hh(p["n"])), prv(X.ll(p["n"]))
+    e = X.ema(p["trend"])
+    with np.errstate(invalid="ignore"):
+        lg, sh = first((X.c > up) & (X.c > e)), first((X.c < dn) & (X.c < e))
+    return S(X.n, lg, sh), {"Donchian high": (up, 1), "Donchian low": (dn, 1), f"EMA {p['trend']}": (e, 1)}, {"Close − High": X.c - up, "Close − Low": X.c - dn}
+
+
+def st_ichi_cloud(X, p):
+    def mid(n):
+        return (X.hh(n) + X.ll(n)) / 2
+    k = int(p["k"])
+    ten, kij = mid(p["t"]), mid(k)
+    if X.n <= k:
+        return S(X.n, False, False), {}, {}
+    sa = np.r_[np.full(k, np.nan), ((ten + kij) / 2)[:-k]]
+    sb = np.r_[np.full(k, np.nan), mid(p["b"])[:-k]]
+    top, bot = np.fmax(sa, sb), np.fmin(sa, sb)
+    return S(X.n, xup(X.c, top), xdn(X.c, bot)), {"Cloud top": (top, 1), "Cloud bottom": (bot, 1)}, {"Close − top": X.c - top, "Close − bottom": X.c - bot}
+
+
+def st_ha_trend(X, p):
+    ho, hh, hl, hc = _ha(X)
+    e = X.ema(p["len"])
+    rng = np.maximum(hh - hl, 1e-12)
+    with np.errstate(invalid="ignore"):
+        bull = (hc > ho) & ((np.minimum(ho, hc) - hl) <= 0.1 * rng) & (hc > e)
+        bear = (hc < ho) & ((hh - np.maximum(ho, hc)) <= 0.1 * rng) & (hc < e)
+    return S(X.n, first(bull), first(bear)), {f"EMA {p['len']}": (e, 1)}, {}
+
+
+def st_elder(X, p):
+    e = X.ema(p["ema"])
+    _, _, h = X.macd(12, 26, 9)
+    with np.errstate(invalid="ignore"):
+        up, dn = (e > prv(e)) & (h > prv(h)), (e < prv(e)) & (h < prv(h))
+    return S(X.n, first(up), first(dn)), {f"EMA {p['ema']}": (e, 1)}, {}
+
+
+def st_linreg(X, p):
+    lr = _linreg(X.c, int(p["n"]))
+    sl = lr - prv(lr)
+    with np.errstate(invalid="ignore"):
+        lg, sh = xup(X.c, lr) & (sl > 0), xdn(X.c, lr) & (sl < 0)
+    return S(X.n, lg, sh), {f"LinReg {p['n']}": (lr, 1)}, {"Close − LinReg": X.c - lr}
+
+
+def st_bb_rsi(X, p):
+    b, u, lo = X.bb(p["len"], p["mult"])
+    r = X.rsi(14)
+    with np.errstate(invalid="ignore"):
+        lg, sh = first((X.c < lo) & (r < p["os"])), first((X.c > u) & (r > p["ob"]))
+    return S(X.n, lg, sh), {"BB upper": (u, 1), "BB lower": (lo, 1)}, {"Close − Lower": X.c - lo, "Close − Upper": X.c - u}
+
+
+def st_cpr(X, p):
+    """Central Pivot Range breakout (popular in India): previous session H/L/C -> P, BC, TC."""
+    if TF_MIN.get(X.tf, 1) >= 1440:
+        ph, pl, pc = prv(X.h), prv(X.l), prv(X.c)
+    else:
+        ph = pd.Series(X.h).groupby(X.dates).max().shift(1).reindex(X.dates).to_numpy()
+        pl = pd.Series(X.l).groupby(X.dates).min().shift(1).reindex(X.dates).to_numpy()
+        pc = pd.Series(X.c).groupby(X.dates).last().shift(1).reindex(X.dates).to_numpy()
+    P = (ph + pl + pc) / 3
+    bc = (ph + pl) / 2
+    tc = 2 * P - bc
+    top, bot = np.fmax(bc, tc), np.fmin(bc, tc)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ok = np.ones(X.n, bool) if p["maxw"] <= 0 else ((top - bot) / P * 100 <= p["maxw"])
+        lg, sh = xup(X.c, top) & ok, xdn(X.c, bot) & ok
+    return S(X.n, lg, sh), {"CPR top": (top, 1), "CPR bottom": (bot, 1), "Pivot": (P, 1)}, {"Close − top": X.c - top, "Close − bottom": X.c - bot}
+
+
+# ----------------------------------------------------------------------------
+# Price-action / ICT / Fibonacci / range / volume-profile strategies
+# Strategies with an "auto" parameter can supply their own stop (info["_sl"]) and an automatic reward:risk target.
+# ----------------------------------------------------------------------------
+def _pivot_lists(X, k):
+    """Confirmed swing pivots: ([(idx, price, confirmed_at)] highs, lows)."""
+    def f():
+        H, L = [], []
+        for j in range(k, X.n - k):
+            if X.h[j] > X.h[j - k:j].max() and X.h[j] >= X.h[j + 1:j + k + 1].max():     # plateau -> first bar only
+                H.append((j, float(X.h[j]), j + k))
+            if X.l[j] < X.l[j - k:j].min() and X.l[j] <= X.l[j + 1:j + k + 1].min():
+                L.append((j, float(X.l[j]), j + k))
+        return H, L
+    return X._memo(("pivl", int(k)), f)
+
+
+def _fib_leg(X, k):
+    """Per bar: last confirmed swing high / low (value, index). The later pivot ends the impulse leg."""
+    def f():
+        H, L = _pivot_lists(X, k)
+        n = X.n
+        hv, lv = np.full(n, np.nan), np.full(n, np.nan)
+        hi_, li_ = np.full(n, -1), np.full(n, -1)
+        ph = pl = 0
+        ch, cl = (-1, np.nan), (-1, np.nan)
+        for i in range(n):
+            while ph < len(H) and H[ph][2] <= i:
+                ch = (H[ph][0], H[ph][1])
+                ph += 1
+            while pl < len(L) and L[pl][2] <= i:
+                cl = (L[pl][0], L[pl][1])
+                pl += 1
+            hi_[i], hv[i], li_[i], lv[i] = ch[0], ch[1], cl[0], cl[1]
+        return hv, lv, hi_, li_
+    return X._memo(("fibleg", int(k)), f)
+
+
+def _active_fvg(X, maxage=40):
+    """Latest un-mitigated bullish / bearish fair value gap at each bar: (bull_bot, bull_top, bear_bot, bear_top)."""
+    def f():
+        n, o, h, l, c = X.n, X.o, X.h, X.l, X.c
+        bb, bt, sb, st_ = (np.full(n, np.nan) for _ in range(4))
+        zb, zs = None, None
+        for i in range(2, n):
+            if zb and (c[i] < zb[0] or i - zb[2] > maxage):
+                zb = None
+            if zs and (c[i] > zs[1] or i - zs[2] > maxage):
+                zs = None
+            if l[i] > h[i - 2] and c[i - 1] > o[i - 1]:
+                zb = (h[i - 2], l[i], i)
+            if h[i] < l[i - 2] and c[i - 1] < o[i - 1]:
+                zs = (h[i], l[i - 2], i)
+            if zb:
+                bb[i], bt[i] = zb[0], zb[1]
+            if zs:
+                sb[i], st_[i] = zs[0], zs[1]
+        return bb, bt, sb, st_
+    return X._memo(("afvg", int(maxage)), f)
+
+
+def _pa_flags(X):
+    o, h, l, c = X.o, X.h, X.l, X.c
+    body = np.abs(c - o)
+    rng = np.maximum(h - l, 1e-12)
+    lw, uw = np.minimum(o, c) - l, h - np.maximum(o, c)
+    with np.errstate(invalid="ignore"):
+        hammer = (lw >= 2 * body) & (uw <= np.maximum(body, 0.15 * rng)) & (c >= l + 0.6 * rng)
+        star = (uw >= 2 * body) & (lw <= np.maximum(body, 0.15 * rng)) & (c <= l + 0.4 * rng)
+        beng = (c > o) & (prv(c) < prv(o)) & (c >= prv(o)) & (o <= prv(c))
+        seng = (c < o) & (prv(c) > prv(o)) & (c <= prv(o)) & (o >= prv(c))
+        ib_up = (prv(h) < prv(h, 2)) & (prv(l) > prv(l, 2)) & (c > prv(h))
+        ib_dn = (prv(h) < prv(h, 2)) & (prv(l) > prv(l, 2)) & (c < prv(l))
+    return hammer | beng | ib_up, star | seng | ib_dn
+
+
+_AUTO = [("auto", "Use strategy SL + auto target (off = sidebar SL / target)", False), ("rr", "Auto target reward : risk", 2.0),
+         ("buf", "SL buffer (× ATR)", 0.25)]
+
+
+def _pack(X, lg, sh, sl, info=None, gap=None):
+    info = dict(info or {})
+    info["_sl"] = (sl, 0)
+    return S(X.n, lg, sh), info, (gap or {})
+
+
+# ---- EMA + classic pivot (P / R1 / R2 / S1 / S2) break with confirmation ------------------
+def st_ema_pivot(X, p):
+    pv = _pivots_prev(X)
+    e, a, n, m = X.ema(p["ema"]), X.atr(14), X.n, int(p["confirm"])
+    lg, sh, sl = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan)
+    for nm in ("P", "R1", "R2"):
+        lvl = pv[nm]
+        up = xup(X.c, lvl)
+        with np.errstate(invalid="ignore"):
+            above = X.c > lvl
+        for i in range(m, n):
+            if up[i - m] and above[i - m:i + 1].all() and X.c[i] > e[i] and e[i] > e[i - 1] and not lg[i]:
+                lg[i] = True
+                sl[i] = min(float(X.l[i - m:i + 1].min()), float(lvl[i])) - p["buf"] * a[i]
+    for nm in ("P", "S1", "S2"):
+        lvl = pv[nm]
+        dn = xdn(X.c, lvl)
+        with np.errstate(invalid="ignore"):
+            below = X.c < lvl
+        for i in range(m, n):
+            if dn[i - m] and below[i - m:i + 1].all() and X.c[i] < e[i] and e[i] < e[i - 1] and not sh[i]:
+                sh[i] = True
+                sl[i] = max(float(X.h[i - m:i + 1].max()), float(lvl[i])) + p["buf"] * a[i]
+    lg, sh = first(lg), first(sh)
+    return _pack(X, lg, sh, sl, {f"EMA {p['ema']}": (e, 1), "Pivot": (pv["P"], 1), "R1": (pv["R1"], 1), "S1": (pv["S1"], 1)})
+
+
+# ---- Price action composite ---------------------------------------------------------------
+def st_pa_comp(X, p):
+    bull_pa, bear_pa = _pa_flags(X)
+    e, r, a = X.ema(p["trend"]), X.rsi(14), X.atr(14)
+    swh, _, swl, _ = X.sw()
+    avgv = _roll(X.v, 20, "mean")
+    with np.errstate(invalid="ignore"):
+        nsup, nres = np.abs(X.l - swl) <= 0.5 * a, np.abs(X.h - swh) <= 0.5 * a
+        vs = (X.v > 1.2 * avgv) if np.nansum(X.v) > 0 else np.zeros(X.n, bool)
+        sc_l = bull_pa * 1 + (X.c > e) + (r > 50) + nsup + vs + (X.c > X.o)
+        sc_s = bear_pa * 1 + (X.c < e) + (r < 50) + nres + vs + (X.c < X.o)
+        lg, sh = first(bull_pa & (sc_l >= p["need"])), first(bear_pa & (sc_s >= p["need"]))
+    sl = np.where(lg, X.l - p["buf"] * a, np.where(sh, X.h + p["buf"] * a, np.nan))
+    return _pack(X, lg, sh, sl, {f"EMA {p['trend']}": (e, 1)}, {"Long score": sc_l - p["need"], "Short score": sc_s - p["need"]})
+
+
+# ---- Macro trend EMA scalper ---------------------------------------------------------------
+def st_macro_scalper(X, p):
+    macro, f, s_ = X.ema(p["macro"]), X.ema(p["fast"]), X.ema(p["slow"])
+    a = X.atr(14)
+    with np.errstate(invalid="ignore"):
+        up_t, dn_t = (X.c > macro) & (macro > prv(macro, 3)), (X.c < macro) & (macro < prv(macro, 3))
+        lg, sh = xup(f, s_) & up_t, xdn(f, s_) & dn_t
+        # pullback scalp: touches the slow EMA inside the macro trend and closes back with the trend
+        lg |= first(up_t & (X.l <= s_) & (X.c > s_) & (X.c > X.o) & (f > s_))
+        sh |= first(dn_t & (X.h >= s_) & (X.c < s_) & (X.c < X.o) & (f < s_))
+    sl = np.where(lg, np.minimum(X.l, s_) - p["buf"] * a, np.where(sh, np.maximum(X.h, s_) + p["buf"] * a, np.nan))
+    return _pack(X, lg, sh, sl, {f"Macro EMA {p['macro']}": (macro, 1), f"EMA {p['fast']}": (f, 1), f"EMA {p['slow']}": (s_, 1)}, {"Fast − Slow": f - s_})
+
+
+# ---- ICT kill-zone Judas swing -------------------------------------------------------------
+def st_judas(X, p):
+    n = X.n
+    if TF_MIN.get(X.tf, 1) >= 1440:
+        X.warn.append("ICT Kill Zone Judas Swing needs an intraday timeframe")
+        return S(n, False, False), {}, {}
+    hhmm = np.asarray(X.t.hour * 100 + X.t.minute)
+    a = X.atr(14)
+    lg, sh, sl = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan)
+    day, open_px, up_x, dn_x, fired = None, None, None, None, False
+    for i in range(n):
+        if X.dates[i] != day:
+            day, open_px, up_x, dn_x, fired = X.dates[i], None, None, None, False
+        if not (p["zs"] <= hhmm[i] < p["ze"]) or np.isnan(a[i]):
+            continue
+        if open_px is None:
+            open_px = X.o[i]
+        if X.h[i] - open_px >= p["k"] * a[i]:
+            up_x = X.h[i] if up_x is None else max(up_x, X.h[i])
+        if open_px - X.l[i] >= p["k"] * a[i]:
+            dn_x = X.l[i] if dn_x is None else min(dn_x, X.l[i])
+        if not fired:
+            if up_x is not None and X.c[i] < open_px:
+                sh[i], sl[i], fired = True, up_x + p["buf"] * a[i], True
+            elif dn_x is not None and X.c[i] > open_px:
+                lg[i], sl[i], fired = True, dn_x - p["buf"] * a[i], True
+    return _pack(X, lg, sh, sl)
+
+
+# ---- ICT fair value gap entry (displacement + consequent-encroachment retest) ---------------
+def st_ict_fvg(X, p):
+    n, o, h, l, c = X.n, X.o, X.h, X.l, X.c
+    a, e = X.atr(14), X.ema(p["trend"])
+    lg, sh, sl = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan)
+    zones = []
+    for i in range(2, n):
+        for z in zones[:]:
+            z[3] += 1
+            kind, bot, top = z[0], z[1], z[2]
+            mid = (bot + top) / 2
+            if z[3] > p["age"] or (kind == 1 and c[i] < bot) or (kind == -1 and c[i] > top):
+                zones.remove(z)
+            elif kind == 1 and l[i] <= mid and c[i] > mid and c[i] > o[i] and (not p["use_trend"] or c[i] > e[i]):
+                lg[i], sl[i] = True, bot - p["buf"] * a[i]
+                zones.remove(z)
+            elif kind == -1 and h[i] >= mid and c[i] < mid and c[i] < o[i] and (not p["use_trend"] or c[i] < e[i]):
+                sh[i], sl[i] = True, top + p["buf"] * a[i]
+                zones.remove(z)
+        body = abs(c[i - 1] - o[i - 1])
+        if not np.isnan(a[i - 1]) and body >= p["disp"] * a[i - 1]:
+            if l[i] > h[i - 2] and c[i - 1] > o[i - 1]:
+                zones.append([1, h[i - 2], l[i], 0])
+            if h[i] < l[i - 2] and c[i - 1] < o[i - 1]:
+                zones.append([-1, h[i], l[i - 2], 0])
+        del zones[:-6]
+    return _pack(X, lg, sh, sl, {f"EMA {p['trend']}": (e, 1)})
+
+
+# ---- Fibonacci family -------------------------------------------------------------------------
+def _fib_core(X, p, confirm):
+    hv, lv, hi_, li_ = _fib_leg(X, int(p["k"]))
+    a = X.atr(14)
+    R = hv - lv
+    bull, bear = (hi_ > li_) & (li_ >= 0), (li_ > hi_) & (hi_ >= 0)
+    with np.errstate(invalid="ignore"):
+        big = R >= p["minr"] * a
+        zt, zb = hv - p["lo"] * R, hv - p["hi"] * R              # bullish leg: pull-back zone (top, bottom)
+        bz_b, bz_t = lv + p["lo"] * R, lv + p["hi"] * R           # bearish leg: bounce zone (bottom, top)
+        lg = bull & big & (X.l <= zt) & (X.c > zb) & (X.c > X.o)
+        sh = bear & big & (X.h >= bz_b) & (X.c < bz_t) & (X.c < X.o)
+        cl, cs, extra, gap = confirm(X, p, zb, zt, bz_b, bz_t, a)
+        lg, sh = first(lg & cl), first(sh & cs)
+        sl = np.where(lg, lv - p["buf"] * a, np.where(sh, hv + p["buf"] * a, np.nan))
+    info = {"Fib leg high": (hv, 1), "Fib leg low": (lv, 1), "Pull-back zone top": (zt, 1), "Pull-back zone bottom": (zb, 1), **extra}
+    return _pack(X, lg, sh, sl, info, gap)
+
+
+_FIB_P = [("k", "Swing strength (bars each side)", 5), ("lo", "Retracement zone start", 0.5), ("hi", "Retracement zone end", 0.618),
+          ("minr", "Min leg size (× ATR)", 2.0)]
+
+
+def st_fib_ema(X, p):
+    def conf(X, p, zb, zt, bb, bt, a):
+        e = X.ema(p["ema"])
+        with np.errstate(invalid="ignore"):
+            return (X.c > e) & (e > prv(e)), (X.c < e) & (e < prv(e)), {f"EMA {p['ema']}": (e, 1)}, {}
+    return _fib_core(X, p, conf)
+
+
+def st_fib_rsi(X, p):
+    def conf(X, p, zb, zt, bb, bt, a):
+        r = X.rsi(14)
+        rmin = pd.Series(r).rolling(5, min_periods=1).min().to_numpy()
+        rmax = pd.Series(r).rolling(5, min_periods=1).max().to_numpy()
+        with np.errstate(invalid="ignore"):
+            return (r > prv(r)) & (rmin <= p["os"]), (r < prv(r)) & (rmax >= p["ob"]), {"RSI": (r, 0)}, {}
+    return _fib_core(X, p, conf)
+
+
+def st_fib_pivot(X, p):
+    def conf(X, p, zb, zt, bb, bt, a):
+        pv = _pivots_prev(X)
+        tol = p["tol"] * a
+        hit_l, hit_s = np.zeros(X.n, bool), np.zeros(X.n, bool)
+        with np.errstate(invalid="ignore"):
+            for nm in ("P", "S1", "S2", "R1", "R2", "PDH", "PDL"):
+                lv = pv[nm]
+                hit_l |= (lv >= zb - tol) & (lv <= zt + tol)
+                hit_s |= (lv >= bb - tol) & (lv <= bt + tol)
+        return hit_l, hit_s, {"Pivot": (pv["P"], 1)}, {}
+    return _fib_core(X, p, conf)
+
+
+def st_fib_fvg(X, p):
+    def conf(X, p, zb, zt, bb, bt, a):
+        fb, ft, sb, stt = _active_fvg(X, int(p["age"]))
+        with np.errstate(invalid="ignore"):
+            return (ft >= zb) & (fb <= zt), (stt >= bb) & (sb <= bt), {}, {}
+    return _fib_core(X, p, conf)
+
+
+def st_fib_pa(X, p):
+    def conf(X, p, zb, zt, bb, bt, a):
+        bu, be = _pa_flags(X)
+        return bu, be, {}, {}
+    return _fib_core(X, p, conf)
+
+
+# ---- Trend-line break with retest and EMA filter ------------------------------------------------
+def st_tl_retest(X, p):
+    n = X.n
+    H, L = _pivot_lists(X, int(p["k"]))
+    a, e = X.atr(14), X.ema(p["ema"])
+    lg, sh, sl = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan)
+    hs, ls, ph, pl = [], [], 0, 0
+    pend_u = pend_d = None                      # (line value at anchor, slope, anchor idx, break bar)
+    for i in range(n):
+        while ph < len(H) and H[ph][2] <= i:
+            hs.append(H[ph][:2])
+            ph += 1
+        while pl < len(L) and L[pl][2] <= i:
+            ls.append(L[pl][:2])
+            pl += 1
+        if np.isnan(a[i]) or i == 0:
+            continue
+        if len(hs) >= 2 and hs[-1][1] < hs[-2][1]:                      # descending resistance line
+            (i1, v1), (i2, v2) = hs[-2], hs[-1]
+            sp = (v2 - v1) / (i2 - i1)
+            if i > i2 and X.c[i] > v2 + sp * (i - i2) and X.c[i - 1] <= v2 + sp * (i - 1 - i2):
+                pend_u = (v2, sp, i2, i)
+        if len(ls) >= 2 and ls[-1][1] > ls[-2][1]:                      # ascending support line
+            (i1, v1), (i2, v2) = ls[-2], ls[-1]
+            sp = (v2 - v1) / (i2 - i1)
+            if i > i2 and X.c[i] < v2 + sp * (i - i2) and X.c[i - 1] >= v2 + sp * (i - 1 - i2):
+                pend_d = (v2, sp, i2, i)
+        if pend_u and i > pend_u[3]:
+            v2, sp, i2, bi = pend_u
+            line = v2 + sp * (i - i2)
+            if i - bi > p["wait"] or X.c[i] < line - 0.25 * a[i]:
+                pend_u = None
+            elif X.l[i] <= line + 0.25 * a[i] and X.c[i] > line and X.c[i] > e[i] and X.c[i] > X.o[i]:
+                lg[i], sl[i], pend_u = True, min(X.l[i], line) - p["buf"] * a[i], None
+        if pend_d and i > pend_d[3]:
+            v2, sp, i2, bi = pend_d
+            line = v2 + sp * (i - i2)
+            if i - bi > p["wait"] or X.c[i] > line + 0.25 * a[i]:
+                pend_d = None
+            elif X.h[i] >= line - 0.25 * a[i] and X.c[i] < line and X.c[i] < e[i] and X.c[i] < X.o[i]:
+                sh[i], sl[i], pend_d = True, max(X.h[i], line) + p["buf"] * a[i], None
+    return _pack(X, lg, sh, sl, {f"EMA {p['ema']}": (e, 1)})
+
+
+# ---- EMA stack with pull-back + rejection candle ----------------------------------------------
+def st_ema_pb(X, p):
+    f, m, s_ = X.ema(p["fast"]), X.ema(p["mid"]), X.ema(p["slow"])
+    a = X.atr(14)
+    with np.errstate(invalid="ignore"):
+        slow_up, slow_dn = np.where(np.isnan(s_), True, m > s_), np.where(np.isnan(s_), True, m < s_)
+        bu, be = _pa_flags(X)
+        lg = first((f > m) & slow_up & (X.l <= f + p["tol"] * a) & (X.c > f) & (X.c > X.o) & (bu | (X.c > prv(X.h))))
+        sh = first((f < m) & slow_dn & (X.h >= f - p["tol"] * a) & (X.c < f) & (X.c < X.o) & (be | (X.c < prv(X.l))))
+    sl = np.where(lg, np.minimum(X.l, m) - p["buf"] * a, np.where(sh, np.maximum(X.h, m) + p["buf"] * a, np.nan))
+    return _pack(X, lg, sh, sl, {f"EMA {p['fast']}": (f, 1), f"EMA {p['mid']}": (m, 1), f"EMA {p['slow']}": (s_, 1)})
+
+
+# ---- Fixed-range volume profile (POC / value area) --------------------------------------------
+def _vp_block(h, l, v, nb, va):
+    lo, hi = float(l.min()), float(h.max())
+    if hi <= lo:
+        return None
+    edges = np.linspace(lo, hi, nb + 1)
+    bl, bh = edges[:-1], edges[1:]
+    hh = np.maximum(h, l + (hi - lo) * 1e-6)
+    ov = np.clip(np.minimum(bh[None, :], hh[:, None]) - np.maximum(bl[None, :], l[:, None]), 0, None)
+    prof = (ov / np.maximum(hh - l, 1e-12)[:, None] * v[:, None]).sum(0)
+    tot = prof.sum()
+    if tot <= 0:
+        return None
+    poc = int(prof.argmax())
+    a_ = b_ = poc
+    acc = prof[poc]
+    while acc < va / 100.0 * tot and (a_ > 0 or b_ < nb - 1):
+        up = prof[b_ + 1] if b_ < nb - 1 else -1
+        dn = prof[a_ - 1] if a_ > 0 else -1
+        if up >= dn:
+            b_ += 1
+            acc += prof[b_]
+        else:
+            a_ -= 1
+            acc += prof[a_]
+    return (bl[poc] + bh[poc]) / 2, bh[b_], bl[a_]
+
+
+def _vp_levels(X, n, nb, va, by_day):
+    def f():
+        N = X.n
+        poc, vah, val = (np.full(N, np.nan) for _ in range(3))
+        vol = X.v if np.nansum(X.v) > 0 else np.ones(N)
+        if by_day and TF_MIN.get(X.tf, 1) < 1440:
+            days = pd.Series(range(N)).groupby(X.dates).agg(["min", "max"]).sort_values("min").to_numpy()
+            blocks = [(int(a), int(b) + 1) for a, b in days]
+        else:
+            blocks = [(s_, min(s_ + n, N)) for s_ in range(0, N, n)]
+        for bi in range(1, len(blocks)):
+            a0, b0 = blocks[bi - 1]
+            r = _vp_block(X.h[a0:b0], X.l[a0:b0], vol[a0:b0], nb, va)
+            if r:
+                s1, e1 = blocks[bi]
+                poc[s1:e1], vah[s1:e1], val[s1:e1] = r
+        return poc, vah, val
+    return X._memo(("vp", int(n), int(nb), float(va), bool(by_day)), f)
+
+
+def st_vprofile(X, p):
+    poc, vah, val = _vp_levels(X, int(p["n"]), int(p["bins"]), float(p["va"]), bool(p["by_day"]))
+    a = X.atr(14)
+    if p["mode"].startswith("Breakout"):
+        lg, sh = xup(X.c, vah), xdn(X.c, val)
+        sl = np.where(lg, vah - p["buf"] * a, np.where(sh, val + p["buf"] * a, np.nan))
+    else:
+        lg, sh = xup(X.c, val), xdn(X.c, vah)
+        sl = np.where(lg, X.l - p["buf"] * a, np.where(sh, X.h + p["buf"] * a, np.nan))
+    if np.nansum(X.v) == 0:
+        X.warn.append("No volume data: the profile uses time-at-price (TPO) instead of volume")
+    return _pack(X, lg, sh, sl, {"POC": (poc, 1), "VAH": (vah, 1), "VAL": (val, 1)}, {"Close − VAH": X.c - vah, "Close − VAL": X.c - val})
+
+
+# ---- Accumulation → manipulation → distribution -------------------------------------------------
+def st_amd(X, p):
+    hh, ll = prv(X.hh(p["n"])), prv(X.ll(p["n"]))
+    a = X.atr(14)
+    with np.errstate(invalid="ignore"):
+        tight = (hh - ll) <= p["tight"] * a                                   # accumulation: compressed range
+        lg = first(tight & (X.l < ll) & (X.c > ll) & (X.c > X.o))             # manipulation sweep of the lows, close back inside
+        sh = first(tight & (X.h > hh) & (X.c < hh) & (X.c < X.o))
+    sl = np.where(lg, X.l - p["buf"] * a, np.where(sh, X.h + p["buf"] * a, np.nan))
+    return _pack(X, lg, sh, sl, {"Range high": (hh, 1), "Range low": (ll, 1)})
+
+
+# ---- Range breakout family ------------------------------------------------------------------------
+def _rb_base(X, p):
+    hh, ll = prv(X.hh(p["n"])), prv(X.ll(p["n"]))
+    a = X.atr(14)
+    with np.errstate(invalid="ignore"):
+        tight = np.ones(X.n, bool) if p["tight"] <= 0 else (hh - ll) <= p["tight"] * a
+        lg, sh = first((X.c > hh) & tight), first((X.c < ll) & tight)
+    return hh, ll, a, lg, sh
+
+
+def _rb_pack(X, p, hh, ll, a, lg, sh, extra=None):
+    w = hh - ll
+    sl = np.where(lg, ll + p["slf"] * w - p["buf"] * a, np.where(sh, hh - p["slf"] * w + p["buf"] * a, np.nan))
+    return _pack(X, lg, sh, sl, {"Range high": (hh, 1), "Range low": (ll, 1), **(extra or {})})
+
+
+def st_rb(X, p):
+    hh, ll, a, lg, sh = _rb_base(X, p)
+    return _rb_pack(X, p, hh, ll, a, lg, sh)
+
+
+def st_rb_rsi(X, p):
+    hh, ll, a, lg, sh = _rb_base(X, p)
+    r = X.rsi(14)
+    with np.errstate(invalid="ignore"):
+        lg, sh = lg & (r > p["rsi"]), sh & (r < 100 - p["rsi"])
+    return _rb_pack(X, p, hh, ll, a, lg, sh, {"RSI": (r, 0)})
+
+
+def st_rb_ema(X, p):
+    hh, ll, a, lg, sh = _rb_base(X, p)
+    e = X.ema(p["ema"])
+    with np.errstate(invalid="ignore"):
+        lg, sh = lg & (X.c > e) & (e > prv(e)), sh & (X.c < e) & (e < prv(e))
+    return _rb_pack(X, p, hh, ll, a, lg, sh, {f"EMA {p['ema']}": (e, 1)})
+
+
+def st_rb_fvg(X, p):
+    hh, ll, a, lg, sh = _rb_base(X, p)
+    with np.errstate(invalid="ignore"):
+        fb = (X.l > prv(X.h, 2)) & (X.c > X.o)
+        fs = (X.h < prv(X.l, 2)) & (X.c < X.o)
+        lg, sh = lg & (fb | prv(fb)), sh & (fs | prv(fs))
+    return _rb_pack(X, p, hh, ll, a, lg, sh)
+
+
+def st_rb_fib(X, p):
+    """Breakout → wait for a pull-back into the Fibonacci zone of the breakout leg → enter on the rejection candle."""
+    hh, ll, a, b_l, b_s = _rb_base(X, p)
+    n = X.n
+    lg, sh = np.zeros(n, bool), np.zeros(n, bool)
+    pend = None                                   # [side, breakout bar, level, leg origin, extreme]
+    for i in range(n):
+        if b_l[i]:
+            pend = [1, i, hh[i], ll[i], X.h[i]]
+        elif b_s[i]:
+            pend = [-1, i, ll[i], hh[i], X.l[i]]
+        elif pend and i > pend[1]:
+            sd, bi, lvl, org, ext = pend
+            if i - bi > p["wait"] or (sd == 1 and X.c[i] < lvl) or (sd == -1 and X.c[i] > lvl):
+                pend = None
+                continue
+            ext = max(ext, X.h[i]) if sd == 1 else min(ext, X.l[i])
+            pend[4] = ext
+            leg = abs(ext - org)
+            z_top = ext - sd * p["flo"] * leg
+            z_bot = ext - sd * p["fhi"] * leg
+            if sd == 1 and X.l[i] <= z_top and X.c[i] > z_bot and X.c[i] > X.o[i]:
+                lg[i], pend = True, None
+            elif sd == -1 and X.h[i] >= z_top and X.c[i] < z_bot and X.c[i] < X.o[i]:
+                sh[i], pend = True, None
+    return _rb_pack(X, p, hh, ll, a, lg, sh)
+
+
 MA_KINDS = ["EMA", "SMA", "RMA"]
 STRATS = {
     "EMA/SMA Crossover": (st_cross, [("ma", "MA type", MA_KINDS), ("fast", "Fast length", 9), ("slow", "Slow length", 21)]),
@@ -985,6 +1704,55 @@ STRATS = {
     "Volume Breakout": (st_volbreak, [("len", "Volume avg length", 20), ("mult", "Volume × avg", 2.0)]),
     "RSI Reversion 30/70": (st_rsi_rev, [("len", "RSI length", 14), ("os", "Oversold", 30.0), ("ob", "Overbought", 70.0)]),
     "Pin Bar / Hammer": (st_pin, [("ratio", "Wick : body", 2.0)]),
+    "Hull MA Cross": (st_hma, [("fast", "Fast HMA", 9), ("slow", "Slow HMA", 21)]),
+    "KAMA Cross (adaptive MA)": (st_kama, [("n", "Efficiency length", 10), ("fast", "Fast constant", 2), ("slow", "Slow constant", 30)]),
+    "EMA Ribbon Alignment": (st_ribbon, [("scale", "Length scale (1 = 8/13/21/34/55)", 1.0)]),
+    "Triple Supertrend Agreement": (st_tri_st, [("f1", "Factor 1", 1.0), ("f2", "Factor 2", 2.0), ("f3", "Factor 3", 3.0)]),
+    "Supertrend + EMA Trend Filter": (st_st_ema, [("factor", "Factor", 3.0), ("atr", "ATR length", 10), ("trend", "Trend EMA", 200)]),
+    "Z-Score Mean Reversion": (st_zscore, [("n", "Lookback", 20), ("z", "Z threshold", 2.0)]),
+    "Connors RSI-2 Pullback": (st_connors, [("len", "RSI length", 2), ("os", "Oversold", 10.0), ("ob", "Overbought", 90.0), ("trend", "Trend SMA", 200)]),
+    "Aroon Cross": (st_aroon, [("n", "Length", 25)]),
+    "Vortex Cross": (st_vortex, [("n", "Length", 14)]),
+    "Awesome Oscillator Zero Cross": (st_ao, [("fast", "Fast", 5), ("slow", "Slow", 34)]),
+    "TRIX Signal Cross": (st_trix, [("n", "EMA length", 15), ("sig", "Signal", 9)]),
+    "Williams %R Reversal": (st_willr, [("n", "Length", 14), ("os", "Oversold (positive number)", 80.0), ("ob", "Overbought (positive number)", 20.0)]),
+    "MFI Reversion (volume)": (st_mfi, [("n", "Length", 14), ("os", "Oversold", 20.0), ("ob", "Overbought", 80.0)]),
+    "Keltner Mean Reversion": (st_kc_revert, [("len", "EMA length", 20), ("atr", "ATR length", 10), ("mult", "Mult", 2.0)]),
+    "Turtle Breakout + Trend Filter": (st_turtle, [("n", "Breakout lookback", 20), ("trend", "Trend EMA", 100)]),
+    "Ichimoku Cloud Breakout": (st_ichi_cloud, [("t", "Tenkan", 9), ("k", "Kijun", 26), ("b", "Span B", 52)]),
+    "Heikin-Ashi Trend (no-wick + EMA)": (st_ha_trend, [("len", "EMA length", 20)]),
+    "Elder Impulse": (st_elder, [("ema", "EMA length", 13)]),
+    "Linear Regression Cross": (st_linreg, [("n", "Length", 50)]),
+    "Bollinger + RSI Reversal": (st_bb_rsi, [("len", "BB length", 20), ("mult", "Mult", 2.0), ("os", "RSI oversold", 30.0), ("ob", "RSI overbought", 70.0)]),
+    "CPR Breakout (Central Pivot Range)": (st_cpr, [("maxw", "Max CPR width % (0 = any)", 0.0)]),
+    "EMA + Pivot S/R Break (confirmed, auto 1:R)": (st_ema_pivot, [("ema", "EMA length", 50), ("confirm", "Confirmation candles holding beyond the level", 1),
+                                                                    ("auto", "Use strategy SL + auto target (off = sidebar SL / target)", True),
+                                                                    ("rr", "Auto target reward : risk", 2.0), ("buf", "SL buffer (× ATR)", 0.25)]),
+    "Price Action Composite": (st_pa_comp, [("trend", "Trend EMA", 50), ("need", "Min confluence score (of 7)", 4)] + _AUTO),
+    "Macro Trend EMA Scalper": (st_macro_scalper, [("macro", "Macro trend EMA", 200), ("fast", "Fast EMA", 9), ("slow", "Slow EMA", 21)] + _AUTO),
+    "ICT Kill Zone Judas Swing": (st_judas, [("zs", "Kill-zone start (IST, HHMM)", 915), ("ze", "Kill-zone end (IST, HHMM)", 1030),
+                                              ("k", "False-move size (× ATR)", 0.5)] + _AUTO),
+    "ICT Fair Value Gap Entry": (st_ict_fvg, [("trend", "Trend EMA", 50), ("disp", "Displacement body (× ATR)", 1.0), ("age", "Max gap age (bars)", 30),
+                                               ("use_trend", "Trade only with the EMA trend", True)] + _AUTO),
+    "Fibonacci + EMA": (st_fib_ema, _FIB_P + [("ema", "EMA length", 50)] + _AUTO),
+    "Fibonacci + RSI": (st_fib_rsi, _FIB_P + [("os", "RSI oversold (longs)", 40.0), ("ob", "RSI overbought (shorts)", 60.0)] + _AUTO),
+    "Fibonacci + Pivot Points": (st_fib_pivot, _FIB_P + [("tol", "Pivot tolerance (× ATR)", 0.25)] + _AUTO),
+    "Fibonacci + Fair Value Gap": (st_fib_fvg, _FIB_P + [("age", "Max gap age (bars)", 40)] + _AUTO),
+    "Fibonacci + Price Action": (st_fib_pa, _FIB_P + _AUTO),
+    "Trendline Break + Retest + EMA": (st_tl_retest, [("k", "Swing strength (bars each side)", 5), ("ema", "EMA length", 50), ("wait", "Max bars to wait for the retest", 10)] + _AUTO),
+    "EMA Pullback + Rejection Candle": (st_ema_pb, [("fast", "Fast EMA", 20), ("mid", "Mid EMA", 50), ("slow", "Slow EMA", 200), ("tol", "Touch tolerance (× ATR)", 0.3)] + _AUTO),
+    "Fixed Range Volume Profile": (st_vprofile, [("n", "Bars per fixed range", 100), ("bins", "Price bins", 24), ("va", "Value area %", 70.0),
+                                                  ("by_day", "Use each trading day as the range (intraday)", True),
+                                                  ("mode", "Mode", ["Reversion to POC (re-entry into value area)", "Breakout of value area"])] + _AUTO),
+    "Accumulation-Manipulation-Distribution (AMD)": (st_amd, [("n", "Accumulation range (bars)", 20), ("tight", "Max range width (× ATR)", 6.0)] + _AUTO),
+    "Range Breakout": (st_rb, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range (0 = far side, 0.5 = middle)", 0.5)] + _AUTO),
+    "Range Breakout + RSI": (st_rb_rsi, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range", 0.5),
+                                          ("rsi", "RSI above (longs) / below 100−x (shorts)", 55.0)] + _AUTO),
+    "Range Breakout + EMA": (st_rb_ema, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range", 0.5),
+                                          ("ema", "EMA length", 50)] + _AUTO),
+    "Range Breakout + Fibonacci Retest": (st_rb_fib, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range", 0.5),
+                                                       ("wait", "Max bars to wait for the pull-back", 10), ("flo", "Fib zone start", 0.382), ("fhi", "Fib zone end", 0.618)] + _AUTO),
+    "Range Breakout + FVG": (st_rb_fvg, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range", 0.5)] + _AUTO),
 }
 ACT = ["Buy", "Sell", "None"]
 STRADDLE = "Straddle / Strangle (CE + PE)"
@@ -1151,6 +1919,7 @@ def build_signals(X, cfg, start):
     name, P = cfg["strategy"], cfg["sp"]
     px = None
     info, gap = {}, {}
+    X.strat_sl, X.strat_rr = None, None
     if name in IMMEDIATE:
         sig, px = immediate_signals(X, name, P[name], start)
     elif name == "Hybrid":
@@ -1178,6 +1947,8 @@ def build_signals(X, cfg, start):
         sig = S(X.n, first(lg), first(sg))
     else:
         sig, info, gap = STRATS[name][0](X, P[name])
+        if "_sl" in info and P[name].get("auto"):
+            X.strat_sl, X.strat_rr = np.asarray(info["_sl"][0], float), float(P[name].get("rr", 2.0))
     sig = apply_filters(X, sig, info, cfg["flt"])
     if cfg["flip"]:
         sig = -sig
@@ -1366,9 +2137,15 @@ def init_tgt(cfg, side, entry, sl, X, i):
 def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
     """Returns None when the selected SL type cannot be computed (and the points fallback is off) -> trade skipped."""
     sl, ok = init_sl(cfg, side, entry, X, i_sig)
+    ss = getattr(X, "strat_sl", None)
+    own = ss is not None and i_sig < len(ss) and np.isfinite(ss[i_sig]) and (entry - ss[i_sig]) * side > 0
+    if own:                                    # strategy-defined SL with an automatic 1:R target
+        sl, ok = float(ss[i_sig]), True
     if not ok:
         return None
     tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig)
+    if own:
+        tg, disp = entry + side * float(X.strat_rr or 2.0) * abs(entry - sl), False
     i = i_sig
     a = _atr_at(cfg, X, i)
     R = abs(entry - sl) if sl is not None else (a or cfg["sl_pts"])
@@ -1693,7 +2470,8 @@ def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None):
             "Signal Candle Open": round(so[0], 4), "Signal Candle High": round(so[1], 4),
             "Signal Candle Low": round(so[2], 4), "Signal Candle Close": round(so[3], 4),
             "Highest Price": round(pos["hi"], 4), "Lowest Price": round(pos["lo"], 4),
-            "Points": round(pts, 4), "Qty": qty,
+            "Points": round(pts, 4), "Return %": round(pts / avg * 100, 4) if avg else 0.0,
+            "Net Return %": round((gross - ch) / (avg * qty) * 100, 4) if avg and qty else 0.0, "Qty": qty,
             "Adds": "; ".join(f"{p_:.2f}×{q}" for p_, q in pos.get("adds", [])),
             "PnL": round(gross, 2), "Charges": round(ch, 2),
             "Net PnL": round(gross - ch, 2), "Exit Reason": why}
@@ -1703,7 +2481,8 @@ def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None):
 def compute_metrics(tr: pd.DataFrame):
     keys = ["Total trades", "Winning trades", "Losing trades", "Points won", "Points lost", "Net points",
             "Accuracy %", "Sharpe ratio", "Profit factor", "Risk reward", "Max drawdown", "Total charges",
-            "PnL before charges", "PnL after charges", "Expectancy"]
+            "PnL before charges", "PnL after charges", "Expectancy",
+            "Total return %", "Compounded return %", "Avg return / trade %", "Best trade %", "Worst trade %"]
     if tr is None or len(tr) == 0:
         return {k: 0 for k in keys}
     net, pts = tr["Net PnL"].to_numpy(float), tr["Points"].to_numpy(float)
@@ -1721,7 +2500,61 @@ def compute_metrics(tr: pd.DataFrame):
             "Sharpe ratio": round(sharpe, 2), "Profit factor": round(gp / gl, 2) if gl > 0 else (float("inf") if gp > 0 else 0),
             "Risk reward": round(aw / al, 2) if al > 0 else 0, "Max drawdown": round(dd, 2),
             "Total charges": round(float(tr["Charges"].sum()), 2), "PnL before charges": round(float(tr["PnL"].sum()), 2),
-            "PnL after charges": round(float(net.sum()), 2), "Expectancy": round(float(net.mean()), 2)}
+            "PnL after charges": round(float(net.sum()), 2), "Expectancy": round(float(net.mean()), 2),
+            **_ret_metrics(tr)}
+
+
+def _ret_metrics(tr):
+    """Return metrics use 'Net Return %' = net PnL / (average entry × quantity) × 100 (return on the traded notional, after charges)."""
+    if "Net Return %" not in tr:
+        return {"Total return %": 0.0, "Compounded return %": 0.0, "Avg return / trade %": 0.0, "Best trade %": 0.0, "Worst trade %": 0.0}
+    r = tr["Net Return %"].to_numpy(float)
+    comp = float(np.prod(1 + r / 100) - 1) * 100
+    return {"Total return %": round(float(r.sum()), 3), "Compounded return %": round(comp, 3),
+            "Avg return / trade %": round(float(r.mean()), 4), "Best trade %": round(float(r.max()), 3), "Worst trade %": round(float(r.min()), 3)}
+
+
+def returns_table(tr, freq):
+    d = pd.to_datetime(tr["Exit Time (IST)"])
+    key = {"Daily": d.dt.strftime("%Y-%m-%d"), "Weekly": d.dt.strftime("%G-W%V"), "Monthly": d.dt.strftime("%Y-%m"),
+           "Yearly": d.dt.strftime("%Y")}[freq]
+    t = tr.assign(_p=key.to_numpy())
+    g = t.groupby("_p")
+    out = pd.DataFrame({"Trades": g.size(), "Wins": g["Net PnL"].apply(lambda x: int((x > 0).sum())),
+                        "Return %": g["Net Return %"].sum().round(4), "Points": g["Points"].sum().round(2),
+                        "Net PnL": g["Net PnL"].sum().round(2)})
+    out["Win %"] = (out["Wins"] / out["Trades"] * 100).round(1)
+    out["Cumulative return %"] = out["Return %"].cumsum().round(4)
+    out["Compounded return %"] = ((1 + out["Return %"] / 100).cumprod() - 1).mul(100).round(4)
+    out.index.name = freq.replace("ly", "").replace("Dai", "Day")
+    return out.reset_index()
+
+
+def returns_section(tr, key, title="📈 Returns"):
+    if tr is None or len(tr) == 0 or "Net Return %" not in tr:
+        return
+    st.markdown(f"#### {title}")
+    m = compute_metrics(tr)
+    c = st.columns(5)
+    c[0].metric("Total return %", fmtv(m["Total return %"]))
+    c[1].metric("Compounded return %", fmtv(m["Compounded return %"]))
+    c[2].metric("Avg return / trade %", fmtv(m["Avg return / trade %"]))
+    c[3].metric("Best trade %", fmtv(m["Best trade %"]))
+    c[4].metric("Worst trade %", fmtv(m["Worst trade %"]))
+    st.caption("Return % = net PnL ÷ (average entry price × quantity) × 100 - the return on the traded notional after charges "
+               "(for index options this is on the underlying level, not on the option premium).")
+    f = st.radio("Group returns by", ["Daily", "Weekly", "Monthly", "Yearly"], horizontal=True, key=f"{key}_rf")
+    t = returns_table(tr, f)
+    from plotly.subplots import make_subplots
+    fg = make_subplots(specs=[[{"secondary_y": True}]])
+    fg.add_trace(go.Bar(x=t.iloc[:, 0], y=t["Return %"], name="Return %",
+                        marker_color=["#00c853" if v >= 0 else "#ff5252" for v in t["Return %"]]), secondary_y=False)
+    fg.add_trace(go.Scatter(x=t.iloc[:, 0], y=t["Compounded return %"], name="Compounded %", line=dict(color="#4fc3f7", width=2)), secondary_y=True)
+    fg.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.12),
+                     xaxis=dict(type="category"))
+    st.plotly_chart(fg, key=f"{key}_retfig", **STRETCH)
+    st.dataframe(t, hide_index=True, **STRETCH)
+    downloads(t, f"returns_{f.lower()}", f"{key}_ret")
 
 
 # ----------------------------------------------------------------------------
@@ -2042,6 +2875,10 @@ def resolve_sym(text):
         a, b = text.split("/", 1)
         a, b = resolve_leg(a), resolve_leg(b)
         return f"{a}/{b}" if a and b else ""
+    if DIFF_SEP in f" {text} " and re.search(r"\s-\s", text):
+        a, b = re.split(r"\s-\s", text, maxsplit=1)
+        a, b = resolve_leg(a), resolve_leg(b)
+        return f"{a}{DIFF_SEP}{b}" if a and b else ""
     return resolve_leg(text)
 
 
@@ -2069,14 +2906,16 @@ def _leg_state(prefix):
     return resolve_leg(txt), txt
 
 
-def ratio_state(prefix):
+def ratio_state(prefix, op="/"):
     s1, n1 = _leg_state(prefix + "_a")
     s2, n2 = _leg_state(prefix + "_b")
-    return (f"{s1}/{s2}", f"My ratios · {n1} / {n2}") if s1 and s2 else ("", "")
+    if not (s1 and s2):
+        return "", ""
+    return (f"{s1}/{s2}", f"My ratios · {n1} / {n2}") if op == "/" else (f"{s1}{DIFF_SEP}{s2}", f"My differences · {n1} − {n2}")
 
 
-def cb_save_ratio(prefix):
-    sym, lab = ratio_state(prefix)
+def cb_save_ratio(prefix, op="/"):
+    sym, lab = ratio_state(prefix, op)
     if sym:
         st.session_state.setdefault("my_ratios", {})[lab] = sym
 
@@ -2086,24 +2925,24 @@ def cb_clear_ratios():
 
 
 def _leg_widgets(prefix, title, default_label, box):
-    opts = [k for k, v in TICK_FLAT.items() if "/" not in v] + [CUSTOM_LABEL]
+    opts = [k for k, v in TICK_FLAT.items() if not is_pair(v)] + [CUSTOM_LABEL]
     lab = w_sel(title, f"{prefix}_sel", opts, default_label, box=box)
     if lab == CUSTOM_LABEL:
         w_txt(f"{title} - symbol or alias (e.g. usbonds)", f"{prefix}_txt", "", box=box)
 
 
-def ratio_ui(prefix):
+def ratio_ui(prefix, op="/"):
     c1, c2 = st.columns(2)
     _leg_widgets(prefix + "_a", "Ticker 1", "Indices · NIFTY 50", c1)
-    _leg_widgets(prefix + "_b", "Ticker 2", "Forex · USDINR", c2)
-    return ratio_state(prefix)
+    _leg_widgets(prefix + "_b", "Ticker 2", "Indices · BANK NIFTY" if op != "/" and "Indices · BANK NIFTY" in TICK_FLAT else "Forex · USDINR", c2)
+    return ratio_state(prefix, op)
 
 
 def ticker_single(prefix="sb", default_label="Indices · NIFTY 50"):
     m = ticker_map()
-    sel = w_sel("Ticker", f"{prefix}_tk", list(m.keys()) + [CUSTOM_LABEL, RATIO_LABEL], default_label)
+    sel = w_sel("Ticker", f"{prefix}_tk", list(m.keys()) + [CUSTOM_LABEL, RATIO_LABEL, DIFF_LABEL], default_label)
     if sel == CUSTOM_LABEL:
-        txt = w_txt("Custom ticker - symbol or alias (A/B = ratio)", f"{prefix}_custom", "KAYNES.NS")
+        txt = w_txt("Custom ticker - symbol or alias (A/B = ratio, A - B = difference)", f"{prefix}_custom", "KAYNES.NS")
         sym = resolve_sym(txt) or "KAYNES.NS"
     elif sel == RATIO_LABEL:
         sym, lab = ratio_ui(f"{prefix}_r")
@@ -2111,6 +2950,12 @@ def ticker_single(prefix="sb", default_label="Indices · NIFTY 50"):
                   key=f"{prefix}_r_save")
         sym = sym or "^NSEI/USDINR=X"
         st.caption(f"Ratio ticker: `{sym}`")
+    elif sel == DIFF_LABEL:
+        sym, lab = ratio_ui(f"{prefix}_d", DIFF_SEP)
+        st.button("💾 Save difference to all ticker lists", on_click=cb_save_ratio, args=(f"{prefix}_d", DIFF_SEP), disabled=not sym,
+                  key=f"{prefix}_d_save")
+        sym = sym or f"^NSEI{DIFF_SEP}^NSEBANK"
+        st.caption(f"Difference ticker (ticker 1 − ticker 2, in price points): `{sym}`")
     else:
         sym = m[sel]
     return sym, sel
@@ -2124,7 +2969,7 @@ def ticker_multi(prefix, default=None, custom_default="", title="Tickers"):
     c1, c2 = st.columns([3, 2])
     names = c1.multiselect(title, list(m.keys()), key=key)
     with c2:
-        custom = w_txt("Custom tickers / ratios (comma separated; symbol or alias; A/B = ratio)", f"{prefix}_custom", custom_default)
+        custom = w_txt("Custom tickers (comma separated; symbol or alias; A/B = ratio, A - B = difference)", f"{prefix}_custom", custom_default)
     with st.expander("➕ Build a custom ratio (ticker 1 / ticker 2)"):
         sym, lab = ratio_ui(f"{prefix}_r")
         b1, b2 = st.columns(2)
@@ -2132,6 +2977,11 @@ def ticker_multi(prefix, default=None, custom_default="", title="Tickers"):
         if st.session_state.get("my_ratios"):
             b2.button("Clear saved ratios", on_click=cb_clear_ratios, key=f"{prefix}_r_clear")
         st.caption(f"Current ratio: `{sym or '-'}`. Saved ratios appear in every ticker dropdown as “My ratios · …”.")
+    with st.expander("➕ Build a custom difference (ticker 1 − ticker 2)"):
+        dsym, dlab = ratio_ui(f"{prefix}_d", DIFF_SEP)
+        d1_, d2_ = st.columns(2)
+        d1_.button("💾 Save difference to all ticker lists", on_click=cb_save_ratio, args=(f"{prefix}_d", DIFF_SEP), disabled=not dsym, key=f"{prefix}_d_save")
+        st.caption(f"Current difference: `{dsym or '-'}` (price of ticker 1 minus price of ticker 2). Saved ones appear as “My differences · …”.")
     syms = [m[n] for n in names] + [resolve_sym(x) for x in custom.split(",") if x.strip()]
     return list(dict.fromkeys(s for s in syms if s))
 
@@ -2142,11 +2992,11 @@ def set_sidebar_ticker(sym):
     lab = next((k for k, v in m.items() if v == sym), None)
     if lab:
         ss["sb_tk"] = lab
-    elif "/" in sym:
-        a, b = sym.split("/", 1)
-        ss["sb_tk"] = RATIO_LABEL
-        for pre, leg in (("sb_r_a", a), ("sb_r_b", b)):
-            l2 = next((k for k, v in TICK_FLAT.items() if v == leg and "/" not in v), None)
+    elif is_pair(sym):
+        a, op_, b = split_pair(sym)
+        ss["sb_tk"] = RATIO_LABEL if op_ == "/" else DIFF_LABEL
+        for pre, leg in ((("sb_r_a", a), ("sb_r_b", b)) if op_ == "/" else (("sb_d_a", a), ("sb_d_b", b))):
+            l2 = next((k for k, v in TICK_FLAT.items() if v == leg and not is_pair(v)), None)
             if l2:
                 ss[f"{pre}_sel"] = l2
             else:
@@ -2475,6 +3325,9 @@ def render_sidebar():
                     D["pe_strike"] = w_num("PE strike price", "sb_pe_strike", 0.0, box=c2, min_value=0.0)
             if dseg != "Stocks intraday" and dseg != "Stocks delivery":
                 D["product"] = w_sel("Product", "sb_prod", ["INTRADAY", "MARGIN"], "INTRADAY")
+            if st.session_state.get("_dhqty_for") != (sym, dseg):
+                st.session_state["sb_dh_qty"] = default_qty(sym, dseg)
+                st.session_state["_dhqty_for"] = (sym, dseg)
             D["qty"] = w_num("Order quantity (lot size - editable, SEBI changes it)", "sb_dh_qty", default_qty(sym, dseg), min_value=1)
             c1, c2 = st.columns(2)
             D["entry_type"] = w_sel("Entry order", "sb_dh_entry", ["MARKET", "LIMIT"], "MARKET", box=c1)
@@ -2526,7 +3379,7 @@ def render_sidebar():
 # Charts & exports
 # ----------------------------------------------------------------------------
 def rbreaks(sym, tf):
-    if "/" in sym or ticker_class(sym) == "crypto":
+    if is_pair(sym) or ticker_class(sym) == "crypto":
         return []
     if TF_MIN[tf] >= 10080:      # weekly / monthly bars can start on any weekday
         return []
@@ -2690,12 +3543,13 @@ def tab_backtest(cfg):
     if len(r["tr"]):
         show_cols = ["Entry Time (IST)", "Exit Time (IST)", "Recommendation", "Entry Price", "Exit Price", "SL Price",
                      "Target Price", "Signal Candle Open", "Signal Candle High", "Signal Candle Low",
-                     "Signal Candle Close", "Points", "Qty", "Adds", "Leg", "PnL", "Charges", "Net PnL", "Exit Reason"]
+                     "Signal Candle Close", "Points", "Return %", "Net Return %", "Qty", "Adds", "Leg", "PnL", "Charges", "Net PnL", "Exit Reason"]
         if not c["scale"]["on"]:
             show_cols = [x for x in show_cols if x not in ("Qty", "Adds")]
         show_cols = [x for x in show_cols if x in r["tr"].columns]
         st.dataframe(r["tr"][show_cols], hide_index=True, **STRETCH)
         downloads(r["tr"], f"backtest_{slug(c['sym'])}_{c['tf']}", "bt")
+        returns_section(r["tr"], "bt", "📈 Returns")
     else:
         st.info("No trades were generated for this configuration.")
     st.markdown("#### Chart")
@@ -2966,7 +3820,8 @@ def live_panel():
                              "Target": None if p["tgt"] is None else round(p["tgt"], 4),
                              "Dist to SL": None if p["sl"] is None else round(p["side"] * (ltp - p["sl"]), 4),
                              "Dist to target": None if p["tgt"] is None else round(p["side"] * (p["tgt"] - ltp), 4),
-                             "Adds": len(p["adds"]), "PnL": round(g, 2), "Points": round(pts, 4)})
+                             "Adds": len(p["adds"]), "PnL": round(g, 2), "Points": round(pts, 4),
+                             "Return %": round(pts / p["entry"] * 100, 3)})
             else:
                 legs.append({"Leg": nm, "Status": "closed"})
         c[1].metric("Open legs", len(poss))
@@ -2978,7 +3833,8 @@ def live_panel():
         c[1].metric("Avg entry", _nz(sum(px * q for px, q in pos_legs(pos)) / pos["qty"]))
         c[2].metric("Stop-loss", "—" if pos["sl"] is None else _nz(pos["sl"]))
         c[3].metric("Target" + (" (display)" if pos["tgt_disp"] else ""), "—" if pos["tgt"] is None else _nz(pos["tgt"]))
-        c[4].metric("Live PnL", f"{g:,.2f}", f"{pts:,.2f} pts")
+        avg_e = sum(px * q for px, q in pos_legs(pos)) / pos["qty"]
+        c[4].metric("Live PnL", f"{g:,.2f}", f"{pts:,.2f} pts · {pts / avg_e * 100:+.2f}%")
         d = st.columns(5)
         d[0].metric("Highest in trade", _nz(pos["hi"]))
         d[1].metric("Lowest in trade", _nz(pos["lo"]))
@@ -3025,6 +3881,9 @@ def live_panel():
                 nm, d, ov = v["extras"][k]
                 st.plotly_chart(candle_fig(d, ov, f"{nm} ({cfg['tf']})", nm, cfg["tf"], height=340, uirev=f"live{k}"),
                                 key=f"live_{k}", **STRETCH)
+    if L["trades"]:
+        with st.expander("📈 Returns (closed live trades)", expanded=False):
+            returns_section(pd.DataFrame(L["trades"]), "lv_ret", "Live returns")
     with st.expander("Activity log"):
         st.code("\n".join(reversed(L["log"][-25:])) or "—")
 
@@ -3079,9 +3938,11 @@ def history_panel():
     show_metrics({k: m[k] for k in ["Total trades", "Winning trades", "Losing trades", "Accuracy %", "Points won",
                                     "Points lost", "Net points", "PnL before charges", "Total charges", "PnL after charges"]})
     cols = ["Entry Time (IST)", "Exit Time (IST)", "Ticker", "Timeframe", "Strategy", "Leg", "Recommendation", "Entry Price",
-            "Exit Price", "Highest Price", "Lowest Price", "Points", "Qty", "Adds", "PnL", "Charges", "Net PnL", "Duration", "Exit Reason"]
+            "Exit Price", "Highest Price", "Lowest Price", "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL",
+            "Duration", "Exit Reason"]
     st.dataframe(tr[[c for c in cols if c in tr.columns]].iloc[::-1], hide_index=True, **STRETCH)
     downloads(tr, "live_trades", "hist")
+    returns_section(tr, "hist", "📈 Returns (live trades)")
 
 
 def tab_history():
@@ -3584,7 +4445,273 @@ def ca_params(name, schema):
 LVL_COL = {"S/R": "#f5a623", "Liquidity": "#ff7ab6", "SMC": "#b57bff", "ICT": "#00e5ff", "Key": "#9aa0a6"}
 
 
-def ca_figure(df, X, start, sel, title, sym, tf, levels=None, show_bars=250, height=650, patterns=None):
+# ----------------------------------------------------------------------------
+# Drawing board (TradingView-style tools) and ratio / difference bins for the Chart-analysis tab
+# ----------------------------------------------------------------------------
+DRAW_TOOLS = ["Trendline (segment)", "Ray (to last candle)", "Horizontal line", "Vertical line", "Rectangle / zone", "Parallel channel",
+              "Fibonacci retracement", "Fibonacci extension", "Measure (Δ price / % / bars)", "Text note"]
+FIB_RET = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
+FIB_EXT = [0.272, 0.618, 1.0, 1.272, 1.618, 2.0, 2.618]
+FIB_COLORS = {0.0: "#9e9e9e", 0.236: "#ef5350", 0.382: "#ffa726", 0.5: "#ffee58", 0.618: "#66bb6a", 0.786: "#26c6da", 1.0: "#9e9e9e",
+              0.272: "#ab47bc", 1.272: "#ffa726", 1.618: "#66bb6a", 2.0: "#26c6da", 2.618: "#ef5350"}
+
+
+def _drawing_prices(it):
+    out = [it["p1"]]
+    if it.get("p2") is not None:
+        out.append(it["p2"])
+    if it["tool"] == "Parallel channel" and it.get("p3") is not None:
+        out += [it["p3"], it["p3"] + (it["p2"] - it["p1"])]
+    if it["tool"] == "Fibonacci extension":
+        out += [it["p2"] + (it["p2"] - it["p1"]) * r for r in it.get("levels", FIB_EXT)]
+    return out
+
+
+def _add_drawing(fig, x_last, it):
+    kind, col = it["tool"], it.get("color", "#ffd400")
+    t1 = pd.Timestamp(it["t1"])
+    t2 = pd.Timestamp(it["t2"]) if it.get("t2") else t1
+    p1, p2 = float(it["p1"]), float(it["p2"]) if it.get("p2") is not None else float(it["p1"])
+
+    def ln(xa, ya, xb, yb, color=col, dash=None, w=1.7):
+        fig.add_shape(type="line", x0=xa, y0=ya, x1=xb, y1=yb, line=dict(color=color, width=w, dash=dash), row=1, col=1)
+
+    def lab(xa, ya, text, color=col, anchor="left"):
+        fig.add_annotation(x=xa, y=ya, text=text, showarrow=False, font=dict(color=color, size=11), xanchor=anchor, yanchor="bottom", row=1, col=1)
+
+    def yat(t):
+        return p1 if t2 == t1 else p1 + (p2 - p1) * (t - t1).total_seconds() / (t2 - t1).total_seconds()
+
+    if kind.startswith("Trendline"):
+        ln(t1, p1, t2, p2)
+    elif kind.startswith("Ray"):
+        ln(t1, p1, x_last, yat(x_last))
+    elif kind == "Horizontal line":
+        fig.add_hline(y=p1, row=1, col=1, line=dict(color=col, width=1.6), annotation_text=f"{p1:,.2f}", annotation_position="left")
+    elif kind == "Vertical line":
+        fig.add_vline(x=t1, row=1, col=1, line=dict(color=col, width=1.4, dash="dash"))
+    elif kind.startswith("Rectangle"):
+        fig.add_shape(type="rect", x0=t1, x1=t2, y0=p1, y1=p2, line=dict(color=col, width=1.4), fillcolor=col, opacity=0.14, row=1, col=1)
+    elif kind == "Parallel channel":
+        p3 = float(it.get("p3", p1))
+        off = p3 - p1
+        ln(t1, p1, t2, p2)
+        ln(t1, p1 + off, t2, p2 + off)
+        ln(t1, p1 + off / 2, t2, p2 + off / 2, dash="dot", w=1.0)
+    elif kind == "Fibonacci retracement":
+        lv = it.get("levels", FIB_RET)
+        xa = min(t1, t2)
+        for r in lv:
+            y = p2 - (p2 - p1) * r
+            ln(xa, y, x_last, y, FIB_COLORS.get(r, col), w=1.2)
+            lab(xa, y, f"{r:g}  ({y:,.2f})", FIB_COLORS.get(r, col))
+        if 0.5 in lv and 0.618 in lv:
+            fig.add_shape(type="rect", x0=xa, x1=x_last, y0=p2 - (p2 - p1) * 0.5, y1=p2 - (p2 - p1) * 0.618,
+                          line=dict(width=0), fillcolor="#66bb6a", opacity=0.12, row=1, col=1)
+        ln(t1, p1, t2, p2, "#cfd3da", "dot", 1.0)
+    elif kind == "Fibonacci extension":
+        lv = it.get("levels", FIB_EXT)
+        xa = min(t1, t2)
+        for r in lv:
+            y = p2 + (p2 - p1) * r
+            ln(xa, y, x_last, y, FIB_COLORS.get(r, col), w=1.2)
+            lab(xa, y, f"ext {r:g}  ({y:,.2f})", FIB_COLORS.get(r, col))
+        ln(t1, p1, t2, p2, "#cfd3da", "dot", 1.0)
+    elif kind.startswith("Measure"):
+        ln(t1, p1, t2, p2, "#4fc3f7", "dash", 1.4)
+        pct = (p2 / p1 - 1) * 100 if p1 else 0
+        lab(t2, p2, f"Δ {p2 - p1:+,.2f} ({pct:+.2f}%) · {it.get('bars', 0)} bars", "#4fc3f7")
+    elif kind == "Text note":
+        lab(t1, p1, it.get("text", "note"), col)
+
+
+def ca_draw_state(sym):
+    return st.session_state.setdefault("ca_draw", {}).setdefault(sym, [])
+
+
+def cb_draw_add(sym, s, df_times):
+    ss = st.session_state
+    g = lambda k, d=None: ss.get(f"cad_{s}_{k}", d)  # noqa: E731
+    tool = g("tool")
+    a1 = int(g("a1") if g("a1") is not None else 40)
+    a2 = int(g("a2") if g("a2") is not None else 0)
+    n = len(df_times)
+    if g("p1") is None:
+        return
+    p2v = g("p2") if g("p2") is not None else g("p1")
+    t1, t2 = df_times[max(n - 1 - a1, 0)], df_times[max(n - 1 - a2, 0)]
+    it = {"tool": tool, "t1": str(t1), "t2": str(t2), "p1": float(g("p1")), "p2": float(p2v), "color": g("color", "#ffd400"),
+          "bars": abs(a1 - a2)}
+    if tool == "Parallel channel":
+        it["p3"] = float(g("p3") if g("p3") is not None else g("p1"))
+    if tool == "Fibonacci retracement":
+        it["levels"] = [float(v) for v in (g("fibr") or FIB_RET)]
+    if tool == "Fibonacci extension":
+        it["levels"] = [float(v) for v in (g("fibe") or FIB_EXT)]
+    if tool == "Text note":
+        it["text"] = g("text", "note")
+    ca_draw_state(sym).append(it)
+
+
+def cb_draw_undo(sym):
+    d = ca_draw_state(sym)
+    if d:
+        d.pop()
+
+
+def cb_draw_clear(sym):
+    st.session_state.setdefault("ca_draw", {})[sym] = []
+
+
+def cb_draw_reset(s, a1, p1, a2, p2, p3):
+    ss = st.session_state
+    ss[f"cad_{s}_a1"], ss[f"cad_{s}_p1"], ss[f"cad_{s}_a2"], ss[f"cad_{s}_p2"], ss[f"cad_{s}_p3"] = a1, p1, a2, p2, p3
+
+
+def ca_draw_ui(sym, df, X, k):
+    """Drawing board for one ticker. Anchors default to the last two confirmed swing pivots."""
+    s = slug(sym)
+    H, L = _pivot_lists(X, int(k))
+    n = len(df)
+    piv = sorted(([(j, v) for j, v, _ in H[-1:]] + [(j, v) for j, v, _ in L[-1:]]), key=lambda t: t[0])
+    if len(piv) == 2:
+        (j1, v1), (j2, v2) = piv
+    else:
+        j1, v1, j2, v2 = max(n - 40, 0), float(df["close"].iloc[max(n - 40, 0)]), n - 1, float(df["close"].iloc[-1])
+    d1, d2 = n - 1 - j1, n - 1 - j2
+    p3d = v1 - (v2 - v1) * 0.5
+    for kk, vv in (("a1", d1), ("p1", float(v1)), ("a2", d2), ("p2", float(v2)), ("p3", float(p3d)), ("color", "#ffd400")):
+        st.session_state.setdefault(f"cad_{s}_{kk}", vv)
+    with st.expander(f"✏️ Drawing board - {sym}", expanded=True):
+        st.caption("Pick a tool, set the two anchors (candles ago + price; they start at the last two swing pivots) and press Add. "
+                   "Drawings are saved for this ticker while the app runs. You can also sketch freehand on the chart with the toolbar "
+                   "(line / open path / shape / circle / eraser) - those stay while you remain on the page but are not stored.")
+        tool = w_sel("Tool", f"cad_{s}_tool", DRAW_TOOLS, DRAW_TOOLS[0])
+        c = st.columns(5)
+        w_num("Anchor 1 - candles ago", f"cad_{s}_a1", d1, box=c[0], min_value=0)
+        w_num("Anchor 1 - price", f"cad_{s}_p1", float(v1), box=c[1], format="%.4f")
+        if tool not in ("Horizontal line", "Vertical line", "Text note"):
+            w_num("Anchor 2 - candles ago", f"cad_{s}_a2", d2, box=c[2], min_value=0)
+            w_num("Anchor 2 - price", f"cad_{s}_p2", float(v2), box=c[3], format="%.4f")
+        if tool == "Parallel channel":
+            w_num("Parallel line price (at anchor 1)", f"cad_{s}_p3", float(p3d), box=c[4], format="%.4f")
+        if tool == "Text note":
+            w_txt("Text", f"cad_{s}_text", "note", box=c[2])
+        c[4 if tool != "Parallel channel" else 2].color_picker("Colour", key=f"cad_{s}_color")
+        if tool == "Fibonacci retracement":
+            st.multiselect("Retracement levels", [0.0, 0.236, 0.382, 0.5, 0.618, 0.65, 0.705, 0.786, 0.886, 1.0], default=FIB_RET, key=f"cad_{s}_fibr")
+        if tool == "Fibonacci extension":
+            st.multiselect("Extension levels (× swing, projected from anchor 2)", [0.272, 0.5, 0.618, 1.0, 1.272, 1.414, 1.618, 2.0, 2.618, 3.618],
+                           default=FIB_EXT, key=f"cad_{s}_fibe")
+        b = st.columns(4)
+        times = [str(t.tz_localize(None)) for t in df.index]
+        b[0].button("➕ Add drawing", on_click=cb_draw_add, args=(sym, s, times), key=f"cad_{s}_add", type="primary")
+        b[1].button("↩ Undo last", on_click=cb_draw_undo, args=(sym,), key=f"cad_{s}_undo")
+        b[2].button("🗑 Clear all", on_click=cb_draw_clear, args=(sym,), key=f"cad_{s}_clr")
+        b[3].button("🎯 Reset anchors to last swing", on_click=cb_draw_reset, args=(s, d1, float(v1), d2, float(v2), float(p3d)), key=f"cad_{s}_rst")
+        items = ca_draw_state(sym)
+        if items:
+            tb = pd.DataFrame([{"#": i + 1, "Tool": it["tool"], "From": it["t1"][:16], "To": (it.get("t2") or "")[:16],
+                                "Price 1": round(it["p1"], 4), "Price 2": None if it.get("p2") is None else round(it["p2"], 4)}
+                               for i, it in enumerate(items)])
+            st.dataframe(tb, hide_index=True, **STRETCH)
+            downloads(tb, f"drawings_{s}", f"cad_{s}_dl")
+
+
+CA_DRAW_CFG = {"displaylogo": False, "scrollZoom": True,
+               "modeBarButtonsToAdd": ["drawline", "drawopenpath", "drawclosedpath", "drawcircle", "drawrect", "eraseshape"]}
+
+
+# ---- bins (ratio / difference tickers) ------------------------------------------------------------
+def nice_bin_edges(lo, hi, n):
+    """n equal-width, non-overlapping bins on 'nice' boundaries (…10-20, 20-30…) covering [lo, hi]."""
+    n = max(int(n), 1)
+    if not (hi > lo):
+        return [lo, lo + 1.0]
+    raw = (hi - lo) / n
+    mag = 10 ** math.floor(math.log10(raw))
+    for mult in (1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 500, 1000):
+        w = mult * mag
+        start = math.floor(lo / w) * w
+        if start + n * w >= hi:
+            break
+    return [round(start + i * w, 10) for i in range(n + 1)]
+
+
+def ca_bins(series, key, edges, fwd):
+    """series: {name: Series aligned on the ratio timestamps}; key: the series that defines the bins."""
+    r = series[key]
+    b = np.clip(np.digitize(r.to_numpy(float), edges[1:-1], right=False), 0, len(edges) - 2)     # [lo, hi) bins, top bin closed
+    rows = []
+    cur = int(b[-1])
+    for bi in range(len(edges) - 1):
+        m = b == bi
+        row = {"Bin": f"{edges[bi]:g} – {edges[bi + 1]:g}", "Bars": int(m.sum()), "Time %": round(m.mean() * 100, 1), "_cur": bi == cur}
+        for nm, s in series.items():
+            ret = s.pct_change().to_numpy(float)
+            f = (s.shift(-fwd) / s - 1).to_numpy(float) if fwd > 0 else np.full(len(s), np.nan)
+            rm = ret[m & np.isfinite(ret)]
+            fm = f[m & np.isfinite(f)]
+            row[f"{nm} | Cum %"] = round(float((np.prod(1 + rm) - 1) * 100), 3) if len(rm) else None
+            row[f"{nm} | Avg bar %"] = round(float(rm.mean() * 100), 4) if len(rm) else None
+            row[f"{nm} | Win %"] = round(float((rm > 0).mean() * 100), 1) if len(rm) else None
+            row[f"{nm} | Next {fwd} bars %"] = round(float(fm.mean() * 100), 3) if len(fm) else None
+        rows.append(row)
+    return pd.DataFrame(rows), cur
+
+
+def ca_bins_ui(sym, it, items, tf_):
+    ex = it["ex"]
+    (n1, d1), (n2, d2) = ex["t1"], ex["t2"]
+    r = it["df"]["close"]
+    kind = "Difference" if (DIFF_SEP in sym and "/" not in sym) else "Ratio"
+    st.markdown(f"#### 📦 {kind} bins")
+    st.caption(f"The {kind.lower()} value range is split into equal, non-overlapping bins. For every bin, the table shows the returns of each selected ticker "
+               f"on the candles where the {kind.lower()} closed inside that bin: compounded return, average candle return, win rate and the average return over "
+               f"the following N candles. The bin the {kind.lower()} is in right now is shown in **bold**.")
+    s = slug(sym)
+    c = st.columns(4)
+    nb = w_num("Number of bins", f"ca_bins_n_{s}", 5, box=c[0], min_value=1)
+    fw = w_num("Forward candles (N)", f"ca_bins_f_{s}", 5, box=c[1], min_value=0)
+    manual = w_chk("Set the range manually", f"ca_bins_m_{s}", False, box=c[2])
+    lo, hi = float(r.min()), float(r.max())
+    if manual:
+        lo = w_num("Lowest value", f"ca_bins_lo_{s}", float(np.floor(lo)), box=c[2], format="%.4f")
+        hi = w_num("Highest value", f"ca_bins_hi_{s}", float(np.ceil(hi)), box=c[3], format="%.4f")
+    names = [x for x in [sym, n1, n2] + [k for k, v in items.items() if k != sym and v.get("df") is not None]]
+    names = list(dict.fromkeys(names))
+    pick = st.multiselect("Tickers to show returns for", names, default=names[:3], key=f"ca_bins_t_{s}")
+    if not (hi > lo):
+        st.info("Range is empty - widen it.")
+        return
+    edges = nice_bin_edges(lo, hi, int(nb)) if not manual else [lo + (hi - lo) * i / int(nb) for i in range(int(nb) + 1)]
+    src = {sym: r, n1: d1["close"], n2: d2["close"]}
+    for k, v in items.items():
+        if v.get("df") is not None:
+            src.setdefault(k, v["df"]["close"])
+    ser = {}
+    for nm in pick:
+        sx = src[nm]
+        ser[nm] = sx.reindex(r.index, method="ffill").dropna() if nm != sym else r
+    ser = {k: v.reindex(r.index, method="ffill") for k, v in ser.items()}
+    if sym not in ser:
+        ser[sym] = r
+    tb, cur = ca_bins(ser, sym, edges, int(fw))
+    show = tb.drop(columns="_cur")
+    meas = st.multiselect("Measures", ["Cum %", "Avg bar %", "Win %", f"Next {int(fw)} bars %"], default=["Cum %", f"Next {int(fw)} bars %"], key=f"ca_bins_ms_{s}")
+    cols = ["Bin", "Bars", "Time %"] + [c_ for c_ in show.columns if any(c_.endswith(f"| {m_}") for m_ in meas)]
+    md = ["| " + " | ".join(cols) + " |", "|" + "|".join(["---"] * len(cols)) + "|"]
+    for i, row in show.reset_index(drop=True).iterrows():
+        cells = ["" if pd.isna(row[c_]) else (f"{row[c_]:,.3f}" if isinstance(row[c_], float) else str(row[c_])) for c_ in cols]
+        if i == cur:
+            cells = [f"**{x} ◀ now**" if j == 0 else f"**{x}**" for j, x in enumerate(cells)]
+        md.append("| " + " | ".join(cells) + " |")
+    st.markdown("\n".join(md))
+    st.caption(f"Current {kind.lower()}: {float(r.iloc[-1]):,.4f} → bin {show.loc[cur, 'Bin']}. Data: {tf_}, {len(r)} candles.")
+    downloads(show, f"bins_{s}_{tf_}", f"ca_bins_dl_{s}")
+
+
+def ca_figure(df, X, start, sel, title, sym, tf, levels=None, show_bars=250, height=650, patterns=None, draw=None):
     from plotly.subplots import make_subplots
     n = len(df)
     s0 = max(0, n - int(show_bars))
@@ -3640,6 +4767,11 @@ def ca_figure(df, X, start, sel, title, sym, tf, levels=None, show_bars=250, hei
                   annotation_text=fp(float(d["close"].iloc[-1])), annotation_position="right", annotation_font_size=11)
     # y-range from the candles only, so far-away overlays (VWAP, Ichimoku, SAR…) can never squash the candles
     fig.update_yaxes(range=[lo_ - pad, hi_ + pad], row=1, col=1, side="right", gridcolor="rgba(255,255,255,0.07)")
+    for dw in (draw or []):
+        try:
+            _add_drawing(fig, x[-1], dw)
+        except Exception:
+            pass
     fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
                       height=int(height) + 150 * len(panels), margin=dict(l=10, r=10, t=50, b=10),
                       xaxis_rangeslider_visible=False, uirevision=f"ca_{sym}_{tf}_{show_bars}", hovermode="x unified",
@@ -3966,6 +5098,137 @@ def ca_level_table(an):
     return df
 
 
+# ----------------------------------------------------------------------------
+# Trade plan (entry / SL / targets) built from the analysis levels
+# ----------------------------------------------------------------------------
+_PULL = {1: ("Bullish OB top", "Bullish FVG top", "OTE long 0.62", "EMA 20", "VWAP", "Supertrend", "Equilibrium (50%)", "Day open"),
+         -1: ("Bearish OB bottom", "Bearish FVG bottom", "OTE short 0.62", "EMA 20", "VWAP", "Supertrend", "Equilibrium (50%)", "Day open")}
+_STOPL = {1: ("Bullish OB bottom", "Un-swept swing low", "Equal lows (SSL)", "PDL", "Bullish FVG bottom", "Supertrend", "EMA 50", "PWL"),
+          -1: ("Bearish OB top", "Un-swept swing high", "Equal highs (BSL)", "PDH", "Bearish FVG top", "Supertrend", "EMA 50", "PWH")}
+
+
+def ca_reco(an, X, pats=()):
+    price, a, L = an["price"], an["atr"], an["levels"]
+    score, why = 0, []
+    b = an["bias"].split(" ")[0]
+    if b in ("BULLISH", "BEARISH"):
+        sg = 2 if b == "BULLISH" else -2
+        score += sg
+        why.append((sg, f"Overall bias is **{b.lower()}** (EMA 20/50 position, market structure and Supertrend agree)."))
+    _, tr_ = X.st(3.0, 10)
+    if tr_[-1] != 0:
+        score += int(tr_[-1])
+        why.append((int(tr_[-1]), f"Supertrend (3,10) is {'bullish' if tr_[-1] == 1 else 'bearish'}."))
+    _, _, h_ = X.macd(12, 26, 9)
+    if np.isfinite(h_[-1]):
+        sg = 1 if h_[-1] > 0 else -1
+        score += sg
+        why.append((sg, f"MACD histogram is {'positive' if sg == 1 else 'negative'} (momentum {'up' if sg == 1 else 'down'})."))
+    r = float(X.rsi(14)[-1])
+    if np.isfinite(r) and (r >= 55 or r <= 45):
+        sg = 1 if r >= 55 else -1
+        score += sg
+        why.append((sg, f"RSI(14) = {r:.0f} - {'buyers' if sg == 1 else 'sellers'} in control" + (" (but stretched, avoid chasing)." if r >= 75 or r <= 25 else ".")))
+    e20, e50 = float(X.ema(20)[-1]), float(X.ema(50)[-1])
+    if np.isfinite(e20) and np.isfinite(e50):
+        sg = 1 if e20 > e50 else -1
+        score += sg
+        why.append((sg, f"EMA 20 is {'above' if sg == 1 else 'below'} EMA 50."))
+    pb = [p for p in pats if p.get("bias") in ("bull", "bear") and not p.get("fib")]
+    if pb:
+        sg = max(-2, min(2, sum(1 if p["bias"] == "bull" else -1 for p in pb)))
+        if sg:
+            score += sg
+            why.append((sg, "Chart patterns: " + ", ".join(p["name"] for p in pb[:3]) + "."))
+    side = 1 if score >= 2 else -1 if score <= -2 else 0
+    conf = "High" if abs(score) >= 5 else "Medium" if abs(score) >= 3 else "Low"
+
+    def pick(names, below, lo_a, hi_a, ref):
+        c = [l for l in L if l["Level"] in names and (l["Price"] < ref if below else l["Price"] > ref)
+             and lo_a * a <= abs(ref - l["Price"]) <= hi_a * a]
+        if not c:
+            return None
+        return max(c, key=lambda l: l["Price"]) if below else min(c, key=lambda l: l["Price"])
+
+    def plan(sd):
+        pl = {"side": sd, "name": "LONG" if sd == 1 else "SHORT"}
+        z = pick(_PULL[sd], sd == 1, 0.15, 1.5, price)
+        if z:
+            entry, pl["entry_note"] = z["Price"], f"Pullback entry at **{z['Level']}** ({fp(z['Price'])}) - limit order; skip the trade if price runs away without filling."
+        else:
+            entry, pl["entry_note"] = price, "No nearby demand/supply zone: enter at market / next candle open (≈ last price)."
+        sl_l = pick(_STOPL[sd], sd == 1, 0.5, 3.0, entry)
+        if sl_l:
+            sl, pl["sl_note"] = sl_l["Price"] - sd * 0.2 * a, f"Just beyond **{sl_l['Level']}** ({fp(sl_l['Price'])}) with a 0.2×ATR buffer - if it breaks the idea is invalid."
+        else:
+            lo_ = float(X.l[-10:].min()) if sd == 1 else float(X.h[-10:].max())
+            if 0.5 * a <= abs(entry - lo_) <= 3 * a:
+                sl, pl["sl_note"] = lo_ - sd * 0.2 * a, f"Beyond the last 10-candle {'low' if sd == 1 else 'high'} ({fp(lo_)}) + 0.2×ATR buffer."
+            else:
+                sl, pl["sl_note"] = entry - sd * 1.5 * a, "No clean structure level nearby: 1.5×ATR stop."
+        risk = abs(entry - sl)
+        pl.update(entry=float(entry), sl=float(sl), risk=float(risk))
+        cands = sorted([l for l in L if (l["Price"] - entry) * sd >= 0.8 * risk], key=lambda l: sd * l["Price"])
+        tg, last = [], entry
+        for l in cands:
+            if len(tg) == 3:
+                break
+            if abs(l["Price"] - last) >= 0.3 * a and (l["Price"] - entry) * sd > 0:
+                tg.append((float(l["Price"]), f"Next {'resistance' if sd == 1 else 'support'}: **{l['Level']}**"))
+                last = l["Price"]
+        for m_ in (1.5, 2.5, 4.0):
+            if len(tg) >= 3:
+                break
+            px = entry + sd * m_ * risk
+            if all(abs(px - t[0]) >= 0.3 * a for t in tg):
+                tg.append((float(px), f"{m_:g}R projection (no level in the way)"))
+        tg = sorted(tg, key=lambda t: sd * t[0])[:3]
+        pl["targets"] = [{"Target": f"T{i + 1}", "Price": px, "Reward : Risk": round(abs(px - entry) / risk, 2) if risk else None,
+                          "Distance %": round((px / entry - 1) * 100, 2), "Why": why_} for i, (px, why_) in enumerate(tg)]
+        return pl
+
+    plans = [plan(side)] if side else [plan(1), plan(-1)]
+    ru = [t for s_, t in why if side == 0 or s_ == side]
+    rc = [t for s_, t in why if side != 0 and s_ == -side]
+    return {"side": side, "score": score, "conf": conf, "plans": plans, "reasons": ru, "against": rc, "atr": a, "price": price}
+
+
+def ca_reco_ui(rc, sym, tf):
+    st.markdown("#### 🎯 Trade plan (idea generated by rules - not advice)")
+    d = {1: "🟢 LONG (buy)", -1: "🔴 SHORT (sell)", 0: "🟡 NO CLEAR EDGE - wait for a trigger"}[rc["side"]]
+    c = st.columns(3)
+    c[0].metric("Direction", d.split(" (")[0])
+    c[1].metric("Confluence score", f"{rc['score']:+d}")
+    c[2].metric("Confidence", rc["conf"] if rc["side"] else "—")
+    if rc["side"] == 0:
+        st.info("Signals conflict (score between −1 and +1). Two conditional plans are shown: take one only after price breaks "
+                "its trigger and holds. Otherwise stay flat.")
+    rows = []
+    for pl in rc["plans"]:
+        st.markdown(f"**{pl['name']} plan** - {pl['entry_note']}")
+        rr = [{"Level": "Entry", "Price": pl["entry"], "Reward : Risk": None, "Distance %": None, "Why": pl["entry_note"].replace("**", "")},
+              {"Level": "Stop-loss", "Price": pl["sl"], "Reward : Risk": None,
+               "Distance %": round((pl["sl"] / pl["entry"] - 1) * 100, 2), "Why": pl["sl_note"].replace("**", "")}]
+        rr += [{"Level": t["Target"], "Price": t["Price"], "Reward : Risk": t["Reward : Risk"], "Distance %": t["Distance %"],
+                "Why": t["Why"].replace("**", "")} for t in pl["targets"]]
+        df = pd.DataFrame(rr)
+        df["Price"] = df["Price"].round(4)
+        st.dataframe(df, hide_index=True, **STRETCH)
+        for r_ in rr:
+            r_["Plan"] = pl["name"]
+        rows += rr
+        if rc["side"] == 0:
+            st.caption(f"Trigger: {'close above' if pl['side'] == 1 else 'close below'} {fp(pl['entry'])} with momentum; stop {fp(pl['sl'])}.")
+        else:
+            st.caption(f"Risk per unit {fp(pl['risk'])} ({pl['risk'] / rc['atr']:.1f}×ATR). Suggested management: book part at T1 and trail the stop to entry; "
+                       f"exit the rest at T2/T3 or if the stop is hit. Position size = (capital × risk %) ÷ risk per unit.")
+    if rc["reasons"]:
+        st.markdown("**Why this plan**\n" + "\n".join(f"- {t}" for t in rc["reasons"]))
+    if rc["against"]:
+        st.markdown("**Against it / watch-outs**\n" + "\n".join(f"- {t}" for t in rc["against"]))
+    downloads(pd.DataFrame(rows), f"trade_plan_{slug(sym)}_{tf}", f"ca_plan_{slug(sym)}")
+
+
 def ca_use_sidebar(sym):
     st.session_state["ca_custom"] = sym
     st.session_state["ca_tk"] = []
@@ -3984,6 +5247,7 @@ def tab_analysis(cfg):
     show_bars = w_num("Candles to display", "ca_bars", 250, box=c4, min_value=20, step=10)
     height = w_num("Chart height (px)", "ca_h", 650, box=c5, min_value=250, step=50)
     mark = w_chk("Mark key levels on chart", "ca_mark", False)
+    draw_on = w_chk("✏️ Enable drawing tools (trendlines, Fibonacci, channels, zones, freehand…)", "ca_draw_on", False)
     inds = st.multiselect("Indicators (none selected = clean candles)", list(CA_IND.keys()), key="ca_inds")
     sel = {}
     if inds:
@@ -4048,9 +5312,13 @@ def tab_analysis(cfg):
             m[2].metric("ATR(14)", fp(an["atr"]))
             m[3].metric("Last candle (IST)", fmt_ts(df.index[-1])[5:16])
             m[4].button("⬅ Apply to sidebar", on_click=cb_apply, args=(sym, tf_, per_), key=f"ca_apply_{slug(sym)}")
-            st.plotly_chart(ca_figure(df, X, start, sel, f"{sym} ({tf_})", sym, tf_, an["levels"] if mark else None,
-                                      show_bars=int(show_bars), height=int(height), patterns=pats),
-                            key=f"ca_chart_{slug(sym)}", **STRETCH)
+            if draw_on:
+                ca_draw_ui(sym, df, X, int(k))
+            fg = ca_figure(df, X, start, sel, f"{sym} ({tf_})", sym, tf_, an["levels"] if mark else None,
+                           show_bars=int(show_bars), height=int(height), patterns=pats, draw=ca_draw_state(sym) if draw_on else None)
+            if draw_on:
+                fg.update_layout(newshape=dict(line=dict(color="#ffd400", width=2)), dragmode="pan")
+            st.plotly_chart(fg, key=f"ca_chart_{slug(sym)}", config=CA_DRAW_CFG if draw_on else None, **STRETCH)
             if pat_on:
                 st.markdown("#### 📐 Chart patterns")
                 if not pat_sel:
@@ -4066,6 +5334,9 @@ def tab_analysis(cfg):
                         Xe = Ctx(d, tf_, int(k))
                         st.plotly_chart(ca_figure(d, Xe, 0, sel, f"{nm} ({tf_})", nm, tf_, show_bars=int(show_bars), height=int(height) * 0.7),
                                         key=f"ca_leg_{slug(sym)}_{key}", **STRETCH)
+            if it["ex"]:
+                ca_bins_ui(sym, it, {a: b for a, b in data["items"].items() if b.get("df") is not None}, tf_)
+            ca_reco_ui(ca_reco(an, X, pats), sym, tf_)
             st.markdown("#### Levels & market read-out")
             lc, rc = st.columns([3, 2])
             with lc:
@@ -4548,6 +5819,1214 @@ def pattern_min_index(pats):
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Straddle analysis tab
+# ----------------------------------------------------------------------------
+_erf = np.vectorize(math.erf)
+
+
+def _ncdf(x):
+    return 0.5 * (1.0 + _erf(np.asarray(x, float) / math.sqrt(2.0)))
+
+
+def bs_straddle(S, K, T, sig, r=0.0):
+    """Black-Scholes European call, put (no dividends). T in years; expired options -> intrinsic value."""
+    S, K, T, sig = (np.asarray(v, float) for v in np.broadcast_arrays(S, K, T, sig))
+    Tc, sg = np.maximum(T, 1e-9), np.maximum(sig, 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d1 = (np.log(S / K) + (r + 0.5 * sg ** 2) * Tc) / (sg * np.sqrt(Tc))
+    d2 = d1 - sg * np.sqrt(Tc)
+    disc = np.exp(-r * Tc)
+    call = S * _ncdf(d1) - K * disc * _ncdf(d2)
+    put = K * disc * _ncdf(-d2) - S * _ncdf(-d1)
+    dead = T <= 0
+    return np.where(dead, np.maximum(S - K, 0), call), np.where(dead, np.maximum(K - S, 0), put)
+
+
+def nice_step(price):
+    for s_ in (0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 25, 50, 100, 200, 500, 1000):
+        if s_ >= price * 0.004:
+            return s_
+    return 1000
+
+
+def strike_step(sym, price):
+    nm = index_name(sym)
+    return STRIKE_STEP.get(nm) or nice_step(price)
+
+
+def _last_weekday_of_month(y, m, wd):
+    d = datetime(y + (m == 12), m % 12 + 1, 1).date() - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - wd) % 7)
+
+
+def _third_weekday(y, m, wd):
+    d = datetime(y, m, 1).date()
+    d += timedelta(days=(wd - d.weekday()) % 7)
+    return d + timedelta(days=14)
+
+
+def expiry_rule(sym, kind):
+    """(weekday, monthly-day-function). NSE: Nifty weekly + all monthlies on Tuesday; BSE: Sensex Thursday; others: Friday / 3rd Friday.
+    These are the current exchange conventions - override the date in the tab if your contract differs (holidays shift expiries)."""
+    nm = index_name(sym)
+    if nm == "SENSEX":
+        wd = 3
+    elif is_indian(sym):
+        wd = 1
+    else:
+        wd = 4
+    monthly = (lambda y, m: _last_weekday_of_month(y, m, wd)) if is_indian(sym) else (lambda y, m: _third_weekday(y, m, wd))
+    return wd, monthly
+
+
+def expiry_on_or_after(d, sym, kind):
+    wd, mon = expiry_rule(sym, kind)
+    if kind == "Weekly":
+        return d + timedelta(days=(wd - d.weekday()) % 7)
+    e = mon(d.year, d.month)
+    return e if e >= d else mon(d.year + (d.month == 12), d.month % 12 + 1)
+
+
+def prev_expiry(e, sym, kind):
+    wd, mon = expiry_rule(sym, kind)
+    if kind == "Weekly":
+        return e - timedelta(days=7)
+    return mon(e.year - (e.month == 1), (e.month - 2) % 12 + 1)
+
+
+def expiry_cycle(sym, kind, back, today):
+    e = expiry_on_or_after(today, sym, kind)
+    for _ in range(int(back)):
+        e = prev_expiry(e, sym, kind)
+    return prev_expiry(e, sym, kind) + timedelta(days=1), e
+
+
+def pick_period(tf, days):
+    for p in TF_PERIODS[tf]:
+        if period_days(p) >= days:
+            return p
+    return TF_PERIODS[tf][-1]
+
+
+def hist_vol(daily_close, window):
+    r = np.log(daily_close / daily_close.shift(1))
+    return (r.rolling(window, min_periods=max(5, window // 2)).std() * math.sqrt(252)).shift(1)
+
+
+def straddle_model(df, vol, start, expiry, rate, iv_mult, fixed_iv, step, K0=None):
+    """Theoretical straddle value over the cycle from the underlying path (Black-Scholes, calendar-time decay)."""
+    exp_dt = pd.Timestamp(expiry).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30)
+    d = df[(df.index >= pd.Timestamp(start).tz_localize(IST)) & (df.index <= exp_dt)].copy()
+    if d.empty:
+        return None
+    last_t = d.index[-1]
+    if last_t < exp_dt - pd.Timedelta(hours=2):                       # project to expiry with spot held at the last price
+        fut = pd.date_range(last_t.normalize() + pd.Timedelta(days=1, hours=15, minutes=30), exp_dt, freq="D")
+        fut = fut[fut.dayofweek < 5]
+        if len(fut) == 0 or fut[-1] != exp_dt:
+            fut = fut.append(pd.DatetimeIndex([exp_dt]))
+        proj = pd.DataFrame({"close": float(d["close"].iloc[-1])}, index=fut.unique())
+        d["projected"] = False
+        proj["projected"] = True
+        d = pd.concat([d[["close", "projected"]], proj])
+    else:
+        d = d[["close"]].assign(projected=False)
+    vd = vol.copy()
+    vd.index = pd.Index([pd.Timestamp(x).date() for x in vd.index])
+    vd = vd[~vd.index.duplicated(keep="last")]
+    sig = pd.Series([vd.get(x.date(), np.nan) for x in d.index], index=d.index).ffill().bfill()
+    sig = sig * iv_mult if not fixed_iv else pd.Series(fixed_iv / 100.0, index=d.index)
+    sig = sig.fillna(float(np.nanmean(sig)) if sig.notna().any() else 0.2)
+    T = ((exp_dt - d.index).total_seconds() / (365.0 * 86400)).to_numpy()
+    S_ = d["close"].to_numpy()
+    K0 = K0 or round(S_[0] / step) * step
+    c0, p0 = bs_straddle(S_, K0, T, sig.to_numpy(), rate)
+    Kr = np.round(S_ / step) * step
+    cr, pr = bs_straddle(S_, Kr, T, sig.to_numpy(), rate)
+    out = pd.DataFrame({"Spot": S_, "IV %": sig.to_numpy() * 100, "Days to expiry": T * 365,
+                        "CE": c0, "PE": p0, "Straddle": c0 + p0,
+                        "Rolling ATM strike": Kr, "Rolling ATM straddle": cr + pr, "Projected": d["projected"].to_numpy()}, index=d.index)
+    return out, K0
+
+
+def dhan_rolling(sym, creds, start, end, interval, expiry_flag, expiry_code, strike="ATM"):
+    """Dhan 'expired options data' (rolling ATM). Max ~31 days per request; CALL and PUT fetched separately.
+    Returns (DataFrame | None, message)."""
+    res = dhan_resolve_underlying(sym)
+    if not res:
+        return None, f"Dhan cannot resolve {sym}"
+    sid, seg, instr = res
+    is_idx = instr == "INDEX"
+    nm = dhan_name(sym)
+    body0 = {"exchangeSegment": "BSE_FNO" if nm == "SENSEX" else "NSE_FNO", "interval": str(interval), "securityId": int(sid),
+             "instrument": "OPTIDX" if is_idx else "OPTSTK", "expiryFlag": expiry_flag, "expiryCode": int(expiry_code),
+             "strike": strike, "requiredData": ["open", "high", "low", "close", "iv", "volume", "strike", "oi", "spot"]}
+    th = get_throttle()
+    parts, err = {"CALL": [], "PUT": []}, None
+    t0 = pd.Timestamp(start).date()
+    t1 = pd.Timestamp(end).date()
+    while t0 <= t1:
+        t_end = min(t0 + timedelta(days=30), t1)
+        for typ in ("CALL", "PUT"):
+            th.wait()
+            try:
+                r = requests.post(f"{DHAN_API}/charts/rollingoption", json={**body0, "drvOptionType": typ, "fromDate": str(t0),
+                                                                           "toDate": str(t_end + timedelta(days=1))},
+                                  headers=_hdr(creds), timeout=40)
+                js = r.json()
+            except Exception as e:  # noqa
+                err = f"Dhan request failed: {str(e)[:100]}"
+                continue
+            d = js.get("data", js) if isinstance(js, dict) else {}
+            side = None
+            for key in ("ce", "pe"):
+                if isinstance(d, dict) and isinstance(d.get(key), dict) and d[key].get("timestamp"):
+                    side = d[key]
+            if side:
+                df = pd.DataFrame({k: v for k, v in side.items() if isinstance(v, list) and len(v) == len(side["timestamp"])})
+                df.index = pd.to_datetime(side["timestamp"], unit="s", utc=True).tz_convert(IST)
+                parts[typ].append(df)
+            else:
+                err = f"Dhan: {str(js)[:160]}"
+        t0 = t_end + timedelta(days=1)
+    if not parts["CALL"] or not parts["PUT"]:
+        return None, err or "Dhan returned no option candles for this window (check the expiry code / plan / date range)."
+    ce = pd.concat(parts["CALL"]).sort_index()
+    pe = pd.concat(parts["PUT"]).sort_index()
+    ce, pe = ce[~ce.index.duplicated()], pe[~pe.index.duplicated()]
+    j = ce[["close", "strike", "iv", "spot", "oi"]].add_prefix("ce_").join(pe[["close", "iv", "oi"]].add_prefix("pe_"), how="inner")
+    out = pd.DataFrame({"Spot": j.get("ce_spot"), "Strike (rolling ATM)": j.get("ce_strike"), "CE": j["ce_close"], "PE": j["pe_close"],
+                        "Straddle": j["ce_close"] + j["pe_close"], "CE IV %": j.get("ce_iv"), "PE IV %": j.get("pe_iv"),
+                        "CE OI": j.get("ce_oi"), "PE OI": j.get("pe_oi")})
+    return out, err
+
+
+def yf_chain_snapshot(sym, max_exp=8):
+    try:
+        return _yf_chain_snapshot(sym, max_exp)
+    except Exception as e:  # noqa
+        return None, f"Could not read the option chain: {str(e)[:140]}"
+
+
+def _yf_chain_snapshot(sym, max_exp=8):
+    if yf is None:
+        return None, "yfinance is not installed"
+    th = get_throttle()
+    t = yf.Ticker(sym)
+    th.wait()
+    exps = list(t.options or [])
+    if not exps:
+        return None, f"yfinance has no listed options for {sym} (it covers mainly US tickers; Indian index/stock options need Dhan)."
+    th.wait()
+    h = t.history(period="5d")
+    spot = float(h["Close"].iloc[-1])
+    rows = []
+    for e in exps[:max_exp]:
+        th.wait()
+        try:
+            ch = t.option_chain(e)
+        except Exception:
+            continue
+        k = float(ch.calls.iloc[(ch.calls["strike"] - spot).abs().argsort().iloc[0]]["strike"])
+        c = ch.calls[ch.calls["strike"] == k].iloc[0]
+        p = ch.puts[ch.puts["strike"] == k]
+        if p.empty:
+            continue
+        p = p.iloc[0]
+
+        def px(o):
+            return float((o["bid"] + o["ask"]) / 2) if o["bid"] > 0 and o["ask"] > 0 else float(o["lastPrice"])
+        dte = (pd.Timestamp(e) - pd.Timestamp.now().normalize()).days
+        tot = px(c) + px(p)
+        rows.append({"Expiry": e, "Days": dte, "ATM strike": k, "Call": round(px(c), 2), "Put": round(px(p), 2), "Straddle": round(tot, 2),
+                     "% of spot": round(tot / spot * 100, 2), "Lower breakeven": round(k - tot, 2), "Upper breakeven": round(k + tot, 2),
+                     "Call IV %": round(float(c.get("impliedVolatility", np.nan)) * 100, 1),
+                     "Put IV %": round(float(p.get("impliedVolatility", np.nan)) * 100, 1)})
+    return (pd.DataFrame(rows), spot) if rows else (None, "No option chain could be read")
+
+
+def straddle_fig(d, K0, title, actual, qty):
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, row_heights=[0.34, 0.38, 0.28], vertical_spacing=0.04,
+                        subplot_titles=("Underlying", "Straddle premium (CE + PE)", f"Short-straddle P&L (sold at first value) × qty {qty:g}"))
+    x = d.index
+    proj = d["Projected"].to_numpy() if "Projected" in d else np.zeros(len(d), bool)
+    first_p = int(np.argmax(proj)) if proj.any() else len(d)
+    fig.add_trace(go.Scatter(x=x, y=d["Spot"], name="Spot", line=dict(color="#e0e0e0", width=1.6)), row=1, col=1)
+    prem0 = float(d["Straddle"].iloc[0])
+    if K0:
+        fig.add_hline(y=K0, row=1, col=1, line=dict(color="#ffd400", dash="dot", width=1), annotation_text=f"Strike {K0:g}")
+        fig.add_hline(y=K0 + prem0, row=1, col=1, line=dict(color="#ff5252", dash="dash", width=1), annotation_text="Upper BE")
+        fig.add_hline(y=K0 - prem0, row=1, col=1, line=dict(color="#00e676", dash="dash", width=1), annotation_text="Lower BE")
+
+    def line(col, name, color, row, w=1.4, dash=None):
+        y = d[col]
+        fig.add_trace(go.Scatter(x=x[:first_p + 1], y=y.iloc[:first_p + 1], name=name, line=dict(color=color, width=w, dash=dash)), row=row, col=1)
+        if first_p < len(d):
+            fig.add_trace(go.Scatter(x=x[first_p - 1 if first_p else 0:], y=y.iloc[first_p - 1 if first_p else 0:], name=f"{name} (projected, spot flat)",
+                                     line=dict(color=color, width=w, dash="dot"), opacity=0.7), row=row, col=1)
+    line("CE", "CE", "#00e676", 2)
+    line("PE", "PE", "#ff5252", 2)
+    line("Straddle", "Straddle", "#4fc3f7", 2, 2.4)
+    if "Rolling ATM straddle" in d:
+        line("Rolling ATM straddle", "Rolling-ATM straddle (model)", "#b0b0b0", 2, 1.2, "dash")
+    pnl = (prem0 - d["Straddle"]) * qty
+    fig.add_trace(go.Scatter(x=x, y=pnl, name="Short-straddle P&L", fill="tozeroy", line=dict(color="#ffb300", width=1.5)), row=3, col=1)
+    fig.add_hline(y=0, row=3, col=1, line=dict(color="#777", width=1))
+    fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
+                      height=820, margin=dict(l=10, r=10, t=70, b=10), legend=dict(orientation="h", y=1.07), hovermode="x unified")
+    return fig
+
+
+# ----------------------------------------------------------------------------
+# Rule of 16 / sigma levels tab
+# ----------------------------------------------------------------------------
+R16_HORIZONS = {"Annual (1σ = spot × IV/100)": 1.0, "Monthly (÷√12)": math.sqrt(1 / 12), "Weekly (÷√52)": math.sqrt(1 / 52),
+                "Daily (÷√252)": math.sqrt(1 / 252), "Daily - Rule of 16 (IV ÷ 16)": 1 / 16}
+R16_PROB = {1: 68.27, 2: 95.45, 3: 99.73}
+R16_VIX = "^INDIAVIX"
+
+
+def _prev_session_close(sym):
+    """Last COMPLETED daily close (the session before today, IST) -> (price, date_str, hist_vol_%, msg). Pairs are built from their legs."""
+    if is_pair(sym):
+        a, b = split_pair(sym)
+        pa, da, ha, ma = _prev_session_close(a)
+        pb, db, hb, mb = _prev_session_close(b)
+        if pa is None or pb is None:
+            return None, None, None, ma or mb
+        op = "/" if "/" in sym else "-"
+        return (pa / pb if op == "/" else pa - pb), da, None, None
+    df, msg = _yf_history(sym, "1d", period="3mo")
+    if df is None:
+        return None, None, None, msg
+    c = df["Close"].dropna()
+    idx = c.index.tz_convert(IST) if getattr(c.index, "tz", None) is not None else c.index
+    today = pd.Timestamp.now(tz=IST).date()
+    keep = np.array([t.date() < today for t in idx])
+    c = c[keep]
+    if len(c) < 2:
+        return None, None, None, f"{sym}: not enough daily history"
+    hv = float(np.log(c / c.shift(1)).dropna().tail(30).std() * math.sqrt(252) * 100)
+    return float(c.iloc[-1]), str(idx[keep][-1].date()), hv, None
+
+
+def r16_levels(spot, iv, mult, n=3):
+    sig = spot * (iv / 100.0) * mult
+    return sig, {k: (spot - k * sig, spot + k * sig) for k in range(1, n + 1)}
+
+
+def cb_r16_refresh():
+    st.session_state.pop("r16_data", None)
+    for k in [k for k in st.session_state if k.startswith(("r16_spot_", "r16_iv_", "r16_vix"))]:
+        del st.session_state[k]
+
+
+def tab_rule16(cfg):
+    st.subheader("📐 Rule of 16 / σ levels")
+    st.caption("1σ = spot × (IV ÷ 100); expected range = spot ± 1σ / 2σ / 3σ. Spot and India VIX default to **yesterday's closing price** "
+               "(the last completed session) and stay editable. Indices use India VIX; stocks and other tickers use their own IV - the default is their "
+               "30-day realised volatility (annualised), so overwrite it with the implied volatility from your option chain.")
+    m = ticker_map()
+    defaults = [k for k, v in m.items() if v in ("^NSEI", "^NSEBANK", "^BSESN") and k.startswith("Indices")]
+    syms = ticker_multi("r16", default=defaults, custom_default="")
+    syms = list(dict.fromkeys(syms))
+    c1, c2 = st.columns([2, 3])
+    c1.button("🔄 Re-fetch yesterday's closes", on_click=cb_r16_refresh, key="r16_refresh")
+    hz = c2.multiselect("Horizons", list(R16_HORIZONS), default=list(R16_HORIZONS)[:1] + list(R16_HORIZONS)[3:4], key="r16_hz")
+    custom_days = w_num("Extra horizon: trading days (0 = off)", "r16_days", 0, box=c1, min_value=0)
+    data = st.session_state.setdefault("r16_data", {})
+    need = [x for x in ([R16_VIX] + syms) if x not in data]
+    if need:
+        with st.spinner("Fetching yesterday's closes (0.3 s throttled)…"):
+            for x in need:
+                p, d, hv, ms = _prev_session_close(x)
+                data[x] = {"p": p, "d": d, "hv": hv, "msg": ms}
+    v = data.get(R16_VIX, {})
+    sv = "r16_vix"
+    if v.get("p") is not None:
+        st.session_state.setdefault(sv, round(v["p"], 2))
+    vix = w_num(f"India VIX (yesterday's close {v.get('d') or '-'})", sv, round(v.get("p") or 16.0, 2), box=c1, min_value=0.0, format="%.2f")
+    if v.get("p") is None:
+        st.warning(f"India VIX could not be fetched ({v.get('msg')}); enter it manually.")
+    if not syms:
+        st.info("Select at least one ticker.")
+        return
+    rows, out = [], []
+    for sym in syms:
+        d = data.get(sym, {})
+        s = slug(sym)
+        idx = sym in ("^NSEI", "^NSEBANK", "^BSESN", "NIFTY_FIN_SERVICE.NS", "^NSMIDCP", "^CNX100", "^CNX200", "^CRSLDX")
+        if d.get("p") is not None:
+            st.session_state.setdefault(f"r16_spot_{s}", round(d["p"], 4))
+        ivdef = vix if idx else (round(d["hv"], 2) if d.get("hv") else vix)
+        st.session_state.setdefault(f"r16_iv_{s}", float(ivdef))
+        with st.container(border=True):
+            a, b, c = st.columns([2, 1, 1])
+            a.markdown(f"**{sym}**  ·  close date: {d.get('d') or '-'}")
+            spot = w_num("Spot / ticker price", f"r16_spot_{s}", float(d.get("p") or 0.0), box=b, min_value=0.0, format="%.4f")
+            lbl = "IV % (India VIX)" if idx else ("IV % (default: 30d realised vol)" if not is_pair(sym) else "IV %")
+            iv = w_num(lbl, f"r16_iv_{s}", float(ivdef), box=c, min_value=0.0, format="%.2f")
+            if d.get("p") is None:
+                st.warning(f"{sym}: {d.get('msg') or 'no data'} - enter the spot manually.")
+            hzs = list(hz) + ([f"{int(custom_days)} trading day(s) (÷√252 × √N)"] if custom_days else [])
+            tb = []
+            for h in hzs:
+                mult = R16_HORIZONS.get(h, math.sqrt(int(custom_days) / 252))
+                sig, lv = r16_levels(spot, iv, mult)
+                row = {"Horizon": h, "1σ (pts)": round(sig, 2), "1σ (%)": round(sig / spot * 100, 3) if spot else None}
+                for k in (3, 2, 1):
+                    row[f"−{k}σ"] = round(lv[k][0], 2)
+                row["Spot"] = round(spot, 2)
+                for k in (1, 2, 3):
+                    row[f"+{k}σ"] = round(lv[k][1], 2)
+                tb.append(row)
+                rows.append({"Ticker": sym, "IV %": iv, **row})
+            if tb:
+                st.dataframe(pd.DataFrame(tb), hide_index=True, **STRETCH)
+    if rows:
+        st.caption("Probability the close stays inside the band (normal assumption): 1σ ≈ 68.3 %, 2σ ≈ 95.4 %, 3σ ≈ 99.7 %. "
+                   "Markets have fat tails, so treat 3σ as a guide, not a ceiling. Educational - not investment advice.")
+        downloads(pd.DataFrame(rows), "rule_of_16_levels", "r16_dl")
+
+
+# ----------------------------------------------------------------------------
+# Option-premium probability tab (VIX -> σ -> Z-score -> probability)
+# ----------------------------------------------------------------------------
+OP_BANDS = [(0.5, "Relatively close to the expected range"), (1.0, "Moderate distance"), (1.5, "Relatively far OTM"),
+            (2.0, "Low-probability target"), (1e9, "Very low-probability target")]
+
+
+def op_sigma(iv, days, basis):
+    """Fraction-of-spot 1σ for `days` calendar days (basis 365) or trading days (basis 252)."""
+    return iv / 100.0 * math.sqrt(max(days, 1e-9) / (365.0 if basis.startswith("Calendar") else 252.0))
+
+
+def op_prob_above(S, X, sig, model, drift=0.0):
+    """P(S_T > X). normal: percentage move ~ N(drift, sig); lognormal: ln(S_T/S) ~ N(drift - sig²/2, sig)."""
+    if X <= 0:
+        return 1.0
+    if model.startswith("Normal"):
+        z = ((X / S - 1.0) - drift) / sig
+    else:
+        z = (math.log(X / S) - (drift - 0.5 * sig * sig)) / sig
+    return float(1.0 - _ncdf(z))
+
+
+def op_expected_payoff(S, K, sig, model, is_call, drift=0.0):
+    """Model expectation of the expiry payoff (undiscounted)."""
+    if model.startswith("Normal"):
+        mu, s_ = S * (1 + drift), S * sig
+        d = (mu - K) / s_ if is_call else (K - mu) / s_
+        pdf = math.exp(-0.5 * d * d) / math.sqrt(2 * math.pi)
+        return float(s_ * (pdf + d * _ncdf(d)))
+    fwd = S * math.exp(drift)
+    if K <= 0:
+        return float(fwd) if is_call else 0.0
+    d1 = (math.log(fwd / K) + 0.5 * sig * sig) / sig
+    d2 = d1 - sig
+    return float(fwd * _ncdf(d1) - K * _ncdf(d2)) if is_call else float(K * _ncdf(-d2) - fwd * _ncdf(-d1))
+
+
+def op_row(label, S, X, sig, model, is_call, drift):
+    """Probability that expiry closes beyond X (above for CE, below for PE) and probability of touching X before expiry."""
+    pa = op_prob_above(S, X, sig, model, drift)
+    p = pa if is_call else 1.0 - pa
+    z = (X / S - 1.0) / sig if is_call else (1.0 - X / S) / sig
+    touch = min(1.0, 2.0 * p)                    # reflection principle, zero drift (approximation)
+    return {"Level": label, "Underlying needed": round(X, 2), "Move (pts)": round(X - S, 2), "Move (%)": round((X / S - 1) * 100, 3),
+            "Z (σ away)": round(z, 2), "P(expiry beyond) %": round(p * 100, 2), "≈ 1 in": round(1 / p, 1) if p > 0 else None,
+            "P(touch before expiry) %": round(touch * 100, 2)}
+
+
+def cb_op_reset():
+    for k in [k for k in st.session_state if k.startswith("pp_") and k not in ("pp_tk", "pp_custom")]:
+        del st.session_state[k]
+
+
+def tab_optprob(cfg):
+    st.subheader("🎲 Option premium probability")
+    st.caption("How likely is an option to reach the premium you are aiming for? Method: India VIX (annualised) → σ for the days left → "
+               "required underlying level → Z-score → probability. Everything is pre-filled (spot, VIX, expiry, a model premium) and every field is editable.")
+    sym, _lab = ticker_single("pp")
+    if is_pair(sym):
+        st.info("Pick a single (non-ratio) ticker for option work.")
+        return
+    s = slug(sym)
+    idx = index_name(sym) is not None
+    key = lambda n: f"pp_{n}_{s}"  # noqa: E731
+    cache = st.session_state.setdefault("pp_cache", {})
+    if sym not in cache or R16_VIX not in cache:
+        with st.spinner("Fetching spot / VIX (0.3 s throttled)…"):
+            for x in dict.fromkeys([sym, R16_VIX]):
+                df, ms = _yf_history(x, "1d", period="3mo")
+                if df is None:
+                    cache[x] = {"last": None, "prev": None, "hv": None, "msg": ms}
+                    continue
+                c = df["Close"].dropna()
+                hv = float(np.log(c / c.shift(1)).dropna().tail(30).std() * math.sqrt(252) * 100) if len(c) > 5 else None
+                cache[x] = {"last": float(c.iloc[-1]), "prev": float(c.iloc[-2]) if len(c) > 1 else float(c.iloc[-1]), "hv": hv, "msg": None}
+    cs, cv = cache.get(sym, {}), cache.get(R16_VIX, {})
+    a = st.columns([1.2, 1.2, 1, 1, 1])
+    basis_spot = a[0].selectbox("Default spot / VIX basis", ["Last price", "Yesterday's close"], key="pp_spotbasis")
+    pk = "last" if basis_spot == "Last price" else "prev"
+    spot_def = cs.get(pk) or 0.0
+    vix_def = cv.get(pk) or 14.0
+    iv_def = vix_def if idx else (cs.get("hv") or vix_def)
+    st.session_state.setdefault(key("spot"), round(spot_def, 2))
+    st.session_state.setdefault("pp_vix", round(vix_def, 2))
+    spot = w_num("Underlying spot", key("spot"), round(spot_def, 2), box=a[1], min_value=0.0, format="%.2f")
+    vix = w_num("India VIX", "pp_vix", round(vix_def, 2), box=a[2], min_value=0.0, format="%.2f")
+    st.session_state.setdefault(key("iv"), round(float(iv_def), 2))
+    iv = w_num("IV % used" + (" (= India VIX)" if idx else " (default: 30d realised vol)"), key("iv"), round(float(iv_def), 2), box=a[3], min_value=0.0, format="%.2f")
+    a[4].button("🔄 Reset to defaults", on_click=cb_op_reset, key="pp_reset")
+    if not spot:
+        st.warning(f"No spot could be fetched ({cs.get('msg')}). Enter it manually.")
+        return
+    if idx and abs(iv - vix) > 1e-9:
+        st.caption("IV differs from India VIX - the VIX box is only the default for index IV.")
+    b = st.columns(5)
+    otype = b[0].selectbox("Option type", ["CE (call)", "PE (put)"], key="pp_type")
+    is_call = otype.startswith("CE")
+    kind = b[1].selectbox("Expiry cycle", ["Weekly", "Monthly"], key="pp_kind")
+    today = pd.Timestamp.now(tz=IST).date()
+    exp_def = expiry_on_or_after(today, sym, kind)
+    st.session_state.setdefault(key("exp"), exp_def)
+    expiry = b[2].date_input("Expiry date (holiday shifts - edit if needed)", key=key("exp"))
+    basis = b[3].selectbox("Time convention", ["Calendar days (÷365, as in the guide)", "Trading days (÷252)"], key="pp_basis")
+    model = b[4].selectbox("Distribution", ["Normal on % move (as in the guide)", "Lognormal (price can't go below 0)"], key="pp_model")
+    cal_days = max((expiry - today).days, 0)
+    trd = int(np.busday_count(today, expiry)) if expiry > today else 0
+    c = st.columns(5)
+    days = w_num("Days remaining (calendar days or trading days per convention)", key("days") + basis[:3], float(cal_days if basis.startswith("Calendar") else trd),
+                 box=c[0], min_value=0.0, step=0.25, format="%.2f")
+    drift = w_num("Expected drift to expiry (%)", "pp_drift", 0.0, box=c[1], step=0.1, format="%.2f") / 100.0
+    step = STRIKE_STEP.get(index_name(sym) or "", None)
+    if step is None:
+        step = max(round(10 ** math.floor(math.log10(spot)) / 20, 2), 0.05) if spot >= 20 else 0.5
+    stp = w_num("Strike step", key("step"), float(step), box=c[2], min_value=0.01, format="%.2f")
+    sig = op_sigma(iv, days if days > 0 else 1e-6, basis)
+    atm = round(spot / stp) * stp
+    far = round(spot * (1 + (1 if is_call else -1) * 1.6 * sig) / stp) * stp
+    st.session_state.setdefault(key("strike" + otype[:2]), float(far))
+    strike = w_num("Strike", key("strike" + otype[:2]), float(far), box=c[3], min_value=0.0, step=float(stp), format="%.2f")
+    T_b = (days / (365.0 if basis.startswith("Calendar") else 252.0))
+    mp = op_expected_payoff(spot, strike, max(sig, 1e-9), "Lognormal", is_call, 0.0)
+    prem_def = round(max(mp, 0.05), 2)
+    st.session_state.setdefault(key("prem" + otype[:2]), prem_def)
+    prem = w_num("Premium paid (₹) - default: model value at this IV", key("prem" + otype[:2]), prem_def, box=c[4], min_value=0.0, step=0.5, format="%.2f")
+    d = st.columns(3)
+    mode = d[0].selectbox("Target defined as", ["Multiple of premium", "Option value (₹)"], key="pp_tmode")
+    if mode == "Multiple of premium":
+        mult = w_num("Target multiple (×)", "pp_mult", 10.0, box=d[1], min_value=1.0, step=1.0)
+        tgt = prem * mult
+        d[2].metric("Target option value", f"₹{tgt:,.2f}")
+    else:
+        tgt = w_num("Target option value (₹)", key("tgt"), round(prem * 10, 2), box=d[1], min_value=0.0, step=1.0, format="%.2f")
+        d[2].metric("Multiple of premium", f"{tgt / prem:,.1f}×" if prem else "-")
+    sgn = 1 if is_call else -1
+    lv = [("At-the-money", spot), ("Strike (ITM begins)", strike), (f"Break-even (strike {'+' if is_call else '−'} premium)", strike + sgn * prem),
+          (f"Target (strike {'+' if is_call else '−'} ₹{tgt:,.2f})", strike + sgn * tgt)]
+    rows = [op_row(n, spot, X, sig, model, is_call, drift) for n, X in lv]
+    z_t = rows[-1]["Z (σ away)"]
+    band = next(t for lim, t in OP_BANDS if abs(z_t) < lim)
+    m = st.columns(5)
+    m[0].metric("1σ move to expiry", f"{sig * 100:.2f}%", f"{spot * sig:,.1f} pts")
+    m[1].metric("Target Z-score", f"{z_t:.2f}σ")
+    m[2].metric("P(reach target at expiry)", f"{rows[-1]['P(expiry beyond) %']:.2f}%")
+    m[3].metric("≈ 1 chance in", f"{rows[-1]['≈ 1 in']}" if rows[-1]["≈ 1 in"] else "-")
+    m[4].metric("P(touch target before expiry)", f"{rows[-1]['P(touch before expiry) %']:.2f}%")
+    st.markdown(f"**Distance band:** {band}.  \nσ = IV × √(T) = {iv:.2f}% × √({days:g}/{365 if basis.startswith('Calendar') else 252}) = **{sig * 100:.3f}%** "
+                f"→ ±{spot * sig:,.1f} pts. Required {'rise' if is_call else 'fall'} of **{abs(rows[-1]['Move (pts)']):,.0f} pts** "
+                f"({abs(rows[-1]['Move (%)']):.2f}%) = **{abs(z_t):.2f}σ**.")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, **STRETCH)
+    st.caption("“P(expiry beyond)” is the chance the underlying closes beyond the level at expiry (above for CE, below for PE). "
+               "“P(touch)” ≈ 2 × that probability (reflection principle, zero drift) - the chance the underlying trades through the level at any time "
+               "before expiry; the option premium usually reaches its target earlier than at expiry, so it is the better yardstick for intraday-exit plans.")
+    # expected value: is the premium fair under this model?
+    ev = op_expected_payoff(spot, strike, max(sig, 1e-9), model, is_call, drift)
+    pt = rows[-1]["P(expiry beyond) %"] / 100
+    e = st.columns(4)
+    e[0].metric("Model expected expiry payoff", f"₹{ev:,.2f}")
+    e[1].metric("Premium paid", f"₹{prem:,.2f}")
+    e[2].metric("Expected return at expiry", f"{(ev / prem - 1) * 100:+.1f}%" if prem else "-")
+    e[3].metric("Win-rate needed for target-only strategy", f"{100 / (tgt / prem):.1f}%" if tgt > prem else "-")
+    st.caption("A low probability is not automatically a bad trade - what matters is probability × payoff versus the premium. "
+               "“Win-rate needed” = 1 ÷ target multiple (the break-even hit-rate if every winner pays exactly the target and every loser loses the whole premium); "
+               f"compare it with the {pt * 100:.1f}% model probability. Costs and slippage are ignored.")
+    # ladder of strikes / outcomes
+    st.markdown("#### Strike ladder")
+    n = int(w_num("Strikes each side", "pp_ladder_n", 6, box=st, min_value=1))
+    lad = []
+    for j in range(-n, n + 1):
+        K = atm + j * stp
+        pr = op_expected_payoff(spot, K, max(sig, 1e-9), "Lognormal", is_call, 0.0)
+        be = K + sgn * max(pr, 0.05)
+        pa = op_prob_above(spot, K, sig, model, drift)
+        pbe = op_prob_above(spot, be, sig, model, drift)
+        pT = op_prob_above(spot, K + sgn * tgt, sig, model, drift)
+        f = (lambda v: v) if is_call else (lambda v: 1 - v)
+        lad.append({"Strike": round(K, 2), "Dist (σ)": round(abs(K - spot) / spot / sig, 2), "Model premium": round(pr, 2),
+                    "P(finish ITM) %": round(f(pa) * 100, 2), "P(≥ break-even) %": round(f(pbe) * 100, 2),
+                    f"P(value ≥ ₹{tgt:,.0f}) %": round(f(pT) * 100, 2), "Is selected": abs(K - strike) < stp / 2})
+    ld = pd.DataFrame(lad)
+    st.dataframe(ld.drop(columns="Is selected").style.apply(lambda r: ["font-weight:700;background:rgba(255,212,0,.15)" if ld.loc[r.name, "Is selected"] else "" for _ in r], axis=1),
+                 hide_index=True, **STRETCH)
+    st.markdown("#### Expiry payoff vs underlying")
+    xs = np.linspace(spot * (1 - 3.2 * sig), spot * (1 + 3.2 * sig), 121)
+    pay = np.maximum(sgn * (xs - strike), 0) - prem
+    from plotly.subplots import make_subplots
+    fg = make_subplots(specs=[[{"secondary_y": True}]])
+    fg.add_trace(go.Scatter(x=xs, y=pay, name="P&L per unit at expiry", line=dict(color="#26a69a")))
+    dens = np.array([float((_ncdf((x_ - spot * (1 + drift)) / (spot * sig) + 0.02) - _ncdf((x_ - spot * (1 + drift)) / (spot * sig) - 0.02))) for x_ in xs])
+    fg.add_trace(go.Scatter(x=xs, y=dens / dens.max(), name="Probability density (relative)", fill="tozeroy", line=dict(color="#7e57c2", width=1), opacity=0.35),
+                 secondary_y=True)
+    for k_ in (-3, -2, -1, 1, 2, 3):
+        fg.add_vline(x=spot * (1 + k_ * sig), line=dict(color="#888", width=1, dash="dot"), annotation_text=f"{k_:+d}σ", annotation_position="top")
+    fg.add_vline(x=spot, line=dict(color="#cfd3da", width=1.4))
+    fg.add_vline(x=strike + sgn * tgt, line=dict(color="#ffd400", width=1.6), annotation_text="target", annotation_position="bottom")
+    fg.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=30, b=10),
+                     legend=dict(orientation="h", y=1.1, x=0))
+    fg.update_yaxes(showgrid=False, secondary_y=True, visible=False)
+    st.plotly_chart(fg, key=f"pp_chart_{s}", **STRETCH)
+    downloads(pd.DataFrame(rows), f"option_probability_{s}", "pp_dl")
+    st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
+               "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
+               "supply / demand. Not investment advice.")
+
+
+# ----------------------------------------------------------------------------
+# Short-covering screener (price ↑, OI ↓, change-in-OI ↓, volume ↑)  - futures OI from Dhan
+# ----------------------------------------------------------------------------
+SCV_TFS = ["1m", "5m", "15m", "1h", "1d"]
+
+
+def dhan_fut_series(sym, tf, days, creds):
+    """Near-month futures candles with open interest -> (df[open..volume, oi], msg)."""
+    try:
+        name, is_idx = dhan_name(sym), ticker_class(sym) == "index"
+        fut = dhan_find_derivative("FUT", name, is_idx)
+        if not fut:
+            return None, f"{sym}: no futures contract found in the Dhan master"
+        base = BASE_TF.get(tf, tf)
+        th, now = get_throttle(), datetime.now()
+        common = {"securityId": fut["secid"], "exchangeSegment": fut["seg"], "instrument": "FUTIDX" if is_idx else "FUTSTK", "oi": True}
+        frames = []
+        if base == "1d":
+            th.wait()
+            r = requests.post(f"{DHAN_API}/charts/historical", json={**common, "expiryCode": 0,
+                              "fromDate": (now - timedelta(days=int(days) + 5)).strftime("%Y-%m-%d"),
+                              "toDate": (now + timedelta(days=1)).strftime("%Y-%m-%d")}, headers=_hdr(creds), timeout=30)
+            frames.append(r.json())
+        else:
+            iv = {"1m": "1", "5m": "5", "15m": "15", "60m": "60"}[base]
+            end, total = now, min(int(days), 80)
+            while total > 0:
+                chunk = min(30, total)
+                th.wait()
+                r = requests.post(f"{DHAN_API}/charts/intraday", json={**common, "interval": iv,
+                                  "fromDate": (end - timedelta(days=chunk)).strftime("%Y-%m-%d %H:%M:%S"), "toDate": end.strftime("%Y-%m-%d %H:%M:%S")},
+                                  headers=_hdr(creds), timeout=30)
+                frames.append(r.json())
+                end, total = end - timedelta(days=chunk), total - chunk
+        dfs = []
+        for js in frames:
+            if isinstance(js, dict) and js.get("timestamp"):
+                d = pd.DataFrame({k: js[k] for k in ("open", "high", "low", "close", "volume")})
+                d["oi"] = js.get("open_interest", [np.nan] * len(d))
+                d.index = pd.to_datetime(js["timestamp"], unit="s", utc=True)
+                dfs.append(d)
+        if not dfs:
+            return None, f"{sym}: Dhan returned no futures candles ({str(frames[0])[:100]})"
+        out = pd.concat(dfs).sort_index()
+        out = out[~out.index.duplicated()]
+        return out, None
+    except Exception as e:  # noqa
+        return None, f"{sym}: Dhan futures error {str(e)[:100]}"
+
+
+def scv_evaluate(df, n=3, vol_x=1.2, recent=1, strict=True, min_price_pct=0.0):
+    """Returns the frame with indicator columns; 'hit' = all four flags seen within the last `recent` bars.
+    strict  = the four conditions must have just STARTED (previous window was the opposite)
+    relaxed = the four conditions hold over the last n bars."""
+    d = df.copy()
+    d["doi"] = d["oi"].diff()
+    d["vavg"] = d["volume"].rolling(n + 1).mean().shift(1)
+    c, oi, doi, v, va = d["close"], d["oi"], d["doi"], d["volume"], d["vavg"]
+    if strict:
+        p = (c > c.shift(1)) & (c.shift(1) <= c.shift(1 + n)) & ((c / c.shift(1) - 1) * 100 >= min_price_pct)
+        o = (oi < oi.shift(1)) & (oi.shift(1) >= oi.shift(1 + n))
+        do = (doi < doi.shift(1)) & (doi < 0)
+        vv = (v > va * vol_x) & (v > v.shift(1))
+    else:
+        p = (c > c.shift(n)) & (c > c.shift(1)) & ((c / c.shift(n) - 1) * 100 >= min_price_pct)
+        o = oi < oi.shift(n)
+        do = (doi < 0) & (doi.rolling(n).mean() < 0)
+        vv = (v > va * vol_x)
+    d["c_price"], d["c_oi"], d["c_doi"], d["c_vol"] = p, o, do, vv
+    r = max(int(recent), 1)
+    win = lambda s_: s_.fillna(False).astype(float).rolling(r, min_periods=1).max() > 0     # noqa: E731  (flag seen within the last `recent` bars)
+    d["w_price"], d["w_oi"], d["w_doi"], d["w_vol"] = win(p), win(o), win(do), win(vv)
+    d["hit"] = d["w_price"] & d["w_oi"] & d["w_doi"] & d["w_vol"]
+    return d
+
+
+def scv_figure(d, title, n, height=760):
+    from plotly.subplots import make_subplots
+    x = d.index.tz_convert(IST).tz_localize(None) if d.index.tz is not None else d.index
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.46, 0.18, 0.18, 0.18],
+                        subplot_titles=("Price", "Open interest", "Change in OI", "Volume (average overlay)"))
+    fig.add_trace(go.Candlestick(x=x, open=d["open"], high=d["high"], low=d["low"], close=d["close"], name="Price",
+                                 increasing_line_color="#26a69a", decreasing_line_color="#ef5350"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=x, y=d["oi"], name="OI", line=dict(color="#4fc3f7", width=1.6)), row=2, col=1)
+    fig.add_trace(go.Bar(x=x, y=d["doi"], name="ΔOI", marker_color=np.where(d["doi"].fillna(0) >= 0, "#26a69a", "#ef5350")), row=3, col=1)
+    fig.add_trace(go.Bar(x=x, y=d["volume"], name="Volume", marker_color="rgba(160,170,190,0.55)"), row=4, col=1)
+    fig.add_trace(go.Scatter(x=x, y=d["volume"].rolling(max(n + 1, 2)).mean(), name=f"Avg volume ({n + 1})", line=dict(color="#ffd400", width=1.6)), row=4, col=1)
+    hits = d[d["hit"].fillna(False)]
+    if len(hits):
+        xh = hits.index.tz_convert(IST).tz_localize(None) if hits.index.tz is not None else hits.index
+        fig.add_trace(go.Scatter(x=xh, y=hits["low"] * 0.998, mode="markers", name="Short-covering start",
+                                 marker=dict(symbol="triangle-up", size=11, color="#ffd400")), row=1, col=1)
+    fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=height,
+                      xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=60, b=10), legend=dict(orientation="h", y=1.04, x=0), bargap=0.1)
+    fig.update_xaxes(gridcolor="rgba(255,255,255,0.05)", rangebreaks=[dict(bounds=["sat", "mon"])])
+    return fig
+
+
+def scv_load(cfg, sym, tf, days):
+    c = cfg["creds"]
+    if not (c.get("client_id") and c.get("token")):
+        return None, "Open interest needs Dhan (tick 'Use Dhan data' in the sidebar and enter the client id / token)."
+    return dhan_fut_series(sym, tf, days, c)
+
+
+def scv_panel(cfg, syms, tf, days, n, vol_x, recent, strict, minp, show_all, bars):
+    rows, store = [], {}
+    prog = st.progress(0.0)
+    for i, sym in enumerate(syms):
+        prog.progress((i + 1) / len(syms), text=f"{sym} ({i + 1}/{len(syms)})")
+        df, msg = scv_load(cfg, sym, tf, days)
+        if df is None or len(df) < n + 6 or df["oi"].isna().all():
+            rows.append({"Ticker": sym, "Match": False, "Note": msg or "not enough candles / no OI"})
+            continue
+        d = scv_evaluate(df, n, vol_x, recent, strict, minp)
+        w = d.tail(int(recent))
+        hit = bool(w["hit"].any())
+        l = w[w["hit"]].iloc[-1] if hit else d.iloc[-1]
+        rows.append({"Ticker": sym, "Match": hit, "Price": round(float(l["close"]), 2),
+                     f"Price chg % ({n} bars)": round((l["close"] / d["close"].iloc[-1 - n] - 1) * 100, 2),
+                     "OI": int(l["oi"]), f"OI chg % ({n} bars)": round((l["oi"] / d["oi"].iloc[-1 - n] - 1) * 100, 2), "ΔOI": int(l["doi"]) if np.isfinite(l["doi"]) else None,
+                     "Volume": int(l["volume"]), "Vol ÷ avg": round(float(l["volume"] / l["vavg"]), 2) if l["vavg"] else None,
+                     "Price ↑": bool(l["w_price"]), "OI ↓": bool(l["w_oi"]), "ΔOI ↓": bool(l["w_doi"]), "Volume ↑": bool(l["w_vol"]),
+                     "Signal time (IST)": fmt_ts(w[w["hit"]].index[-1])[5:16] if hit else "", "Note": ""})
+        store[sym] = d
+    prog.empty()
+    res = pd.DataFrame(rows)
+    st.session_state["scv_res"] = {"tbl": res, "store": store, "tf": tf, "days": days, "n": n, "ts": datetime.now().strftime("%H:%M:%S")}
+
+
+def tab_scv(cfg):
+    st.subheader("🔁 Short-covering screener")
+    st.caption("Keeps only tickers where **price starts rising, open interest starts falling, change-in-OI turns (more) negative and volume starts rising** "
+               "- the footprint of short covering. Open interest comes from the near-month **futures** contract via Dhan (Yahoo has no OI), so tick "
+               "'Use Dhan data' in the sidebar. Indian stocks / indices only.")
+    syms = ticker_multi("scv", default=[], custom_default="RELIANCE.NS, SBIN.NS, TATASTEEL.NS", title="Stocks / tickers")
+    syms = [s_ for s_ in dict.fromkeys(syms) if not is_pair(s_)]
+    a = st.columns(6)
+    tf = w_sel("Timeframe", "scv_tf", SCV_TFS, "15m", box=a[0])
+    days = w_num("Period (days of history)", "scv_days", 10, box=a[1], min_value=1)
+    n = w_num("Look-back bars (n)", "scv_n", 3, box=a[2], min_value=1)
+    vx = w_num("Volume > average × ", "scv_vx", 1.2, box=a[3], min_value=0.0, step=0.1)
+    rec = w_num("Signal within last N bars", "scv_rec", 2, box=a[4], min_value=1)
+    minp = w_num("Min price rise %", "scv_minp", 0.0, box=a[5], min_value=0.0, step=0.05)
+    b = st.columns(5)
+    strict = w_chk("Strict 'just started' logic", "scv_strict", True, box=b[0])
+    show_all = w_chk("Plot all tickers (not only matches)", "scv_all", False, box=b[1])
+    bars = w_num("Candles to plot", "scv_bars", 150, box=b[2], min_value=30, step=10)
+    auto = w_chk("Auto-refresh (live)", "scv_auto", False, box=b[3])
+    every = w_num("Refresh every (s)", "scv_every", 60, box=b[4], min_value=10)
+    st.caption("Strict: the move has just turned - e.g. price rises after the previous n bars were flat/down, OI falls after rising/flat, ΔOI turns lower and negative, "
+               "volume jumps above its recent average. Relaxed: all four simply hold over the last n bars.")
+    run = st.button("🔍 Scan", type="primary", key="scv_run", disabled=not syms)
+    if run:
+        with st.spinner("Fetching futures candles with OI (0.3 s throttled)…"):
+            scv_panel(cfg, syms, tf, int(days), int(n), vx, int(rec), strict, minp, show_all, int(bars))
+
+    def show():
+        if auto and st.session_state.get("scv_res") and syms:
+            scv_panel(cfg, syms, tf, int(days), int(n), vx, int(rec), strict, minp, show_all, int(bars))
+        R = st.session_state.get("scv_res")
+        if not R:
+            return
+        tbl = R["tbl"]
+        hits = tbl[tbl["Match"]] if "Match" in tbl else tbl
+        st.markdown(f"**{len(hits)} of {len(tbl)} tickers match** · {R['tf']} · updated {R['ts']}")
+        st.dataframe(tbl, hide_index=True, **STRETCH)
+        downloads(tbl, "short_covering_scan", "scv_dl")
+        if len(hits):
+            pick = st.selectbox("Apply a matched ticker to the sidebar", list(hits["Ticker"]), key="scv_pick")
+            st.button("⬅ Apply to sidebar", on_click=cb_apply, args=(pick, None, None), key="scv_apply")
+        plot = list(R["store"]) if show_all else list(hits["Ticker"]) if len(hits) else []
+        for sym in plot:
+            d = R["store"][sym].tail(int(bars))
+            st.plotly_chart(scv_figure(d, f"{sym} ({R['tf']}) - futures OI", R["n"]), key=f"scv_ch_{slug(sym)}", **STRETCH)
+        if not plot and len(tbl):
+            st.info("No ticker matches right now." + ("" if tbl.get("Note", pd.Series(dtype=str)).fillna("").eq("").all() else " See the Note column for data problems."))
+    st.fragment(run_every=int(every) if auto else None)(show)()
+
+
+# ----------------------------------------------------------------------------
+# Zero Hero (options only): cheap OTM options that start to explode - confluence scanner + paper / Dhan trading
+# (not part of the optimiser, screener or backtester: it needs live option-chain snapshots)
+# ----------------------------------------------------------------------------
+ZH_FLAGS = {
+    "iv": "IV rising", "oi": "OI build-up (vs prev. close)", "oi_n": "N-minute OI change", "vol": "Volume surge (vs band average)",
+    "vol_n": "N-second volume burst", "px": "N-second premium change", "sr": "Support / resistance break or bounce",
+    "atr": "ATR expansion (underlying)", "gamma": "Gamma blast",
+}
+ZH_DEFAULT = {"iv_pct": 1.0, "oi_pct": 5.0, "oi_n_pct": 1.0, "vol_x": 2.0, "vol_n_x": 3.0, "px_pct": 4.0, "atr_x": 1.1, "gamma_q": 0.8, "gamma_dte": 3}
+
+
+def zh_parse_chain(js):
+    """Dhan /optionchain response -> (spot, DataFrame[strike, side, ltp, oi, prev_oi, vol, iv, gamma, delta, secid])."""
+    d = (js or {}).get("data") or {}
+    rows = []
+    for k, v in (d.get("oc") or {}).items():
+        for side, key in (("CE", "ce"), ("PE", "pe")):
+            leg = v.get(key)
+            if not leg:
+                continue
+            g = leg.get("greeks") or {}
+            rows.append({"strike": float(k), "side": side, "ltp": float(leg.get("last_price") or 0), "oi": float(leg.get("oi") or 0),
+                         "prev_oi": float(leg.get("previous_oi") or 0), "vol": float(leg.get("volume") or 0),
+                         "iv": float(leg.get("implied_volatility") or 0), "gamma": float(g.get("gamma") or 0), "delta": float(g.get("delta") or 0),
+                         "secid": str(leg.get("security_id") or "")})
+    return float(d.get("last_price") or 0), pd.DataFrame(rows)
+
+
+def zh_expiries(creds, sid, seg):
+    try:
+        get_throttle().wait()
+        r = requests.post(f"{DHAN_API}/optionchain/expirylist", json={"UnderlyingScrip": int(sid), "UnderlyingSeg": seg}, headers=_hdr(creds), timeout=15)
+        return list((r.json() or {}).get("data") or []), None
+    except Exception as e:  # noqa
+        return [], str(e)[:120]
+
+
+def zh_chain(creds, sid, seg, expiry):
+    try:
+        get_throttle().wait()
+        r = requests.post(f"{DHAN_API}/optionchain", json={"UnderlyingScrip": int(sid), "UnderlyingSeg": seg, "Expiry": str(expiry)}, headers=_hdr(creds), timeout=15)
+        js = r.json()
+        spot, df = zh_parse_chain(js)
+        if df.empty:
+            return None, None, f"Dhan returned an empty chain: {str(js)[:140]}"
+        return spot, df, None
+    except Exception as e:  # noqa
+        return None, None, f"Dhan chain error: {str(e)[:120]}"
+
+
+def _zh_before(hist, now, secs):
+    """Latest snapshot at least `secs` old (or the oldest one we have)."""
+    best = None
+    for t, d in hist:
+        if (now - t).total_seconds() >= secs:
+            best = (t, d)
+    return best or (hist[0] if hist else None)
+
+
+def zh_features(cur, hist, now, P, und, dte, enabled):
+    """cur: current chain frame; hist: [(ts, frame)] older snapshots. und: dict(spot, atr, atr_avg, R1, S1, PDH, PDL, bounce_up, bounce_dn).
+    Returns the band frame with one boolean column per confluence plus 'score' and 'n_enabled'."""
+    d = cur.copy()
+    key = d["strike"].round(4).astype(str) + d["side"]
+    d["_k"] = key
+    def prev_map(secs):
+        s = _zh_before(hist, now, secs)
+        if not s:
+            return None, 0.0
+        o = s[1].assign(_k=s[1]["strike"].round(4).astype(str) + s[1]["side"]).set_index("_k")
+        return o, (now - s[0]).total_seconds()
+    pv, el_n = prev_map(P["n_sec"])
+    pm, el_m = prev_map(P["n_min"] * 60)
+    def col(o, name):
+        return d["_k"].map(o[name]).to_numpy(float) if o is not None else np.full(len(d), np.nan)
+    d["px_n"] = (d["ltp"] / col(pv, "ltp") - 1) * 100
+    d["vol_dn"] = d["vol"] - col(pv, "vol")
+    d["iv_dm"] = d["iv"] - col(pm, "iv")
+    d["oi_dm_pct"] = (d["oi"] / col(pm, "oi") - 1) * 100
+    d["oi_day_pct"] = np.where(d["prev_oi"] > 0, (d["oi"] / d["prev_oi"].replace(0, np.nan) - 1) * 100, np.nan)
+    avgv = d.groupby("side")["vol"].transform("mean")
+    rate = d["vol"] / max((now.hour * 3600 + now.minute * 60 + now.second) - (9 * 3600 + 15 * 60), 60)       # contracts / s since open
+    d["f_iv"] = d["iv_dm"] >= P["iv_pct"]
+    d["f_oi"] = d["oi_day_pct"] >= P["oi_pct"]
+    d["f_oi_n"] = d["oi_dm_pct"].abs() >= P["oi_n_pct"]
+    d["f_vol"] = d["vol"] >= P["vol_x"] * avgv
+    d["f_vol_n"] = (d["vol_dn"] > 0) & (d["vol_dn"] >= P["vol_n_x"] * rate * max(el_n, 1.0))
+    d["f_px"] = d["px_n"] >= P["px_pct"]
+    ce = d["side"] == "CE"
+    d["f_sr"] = np.where(ce, (und["spot"] >= und["R1"]) | und["bounce_up"], (und["spot"] <= und["S1"]) | und["bounce_dn"])
+    d["f_atr"] = bool(und["atr"] >= P["atr_x"] * und["atr_avg"]) if und["atr_avg"] else False
+    gq = d.groupby("side")["gamma"].transform(lambda s: s.quantile(P["gamma_q"]))
+    d["f_gamma"] = (d["gamma"] >= gq) & (d["gamma"] > 0) & (dte <= P["gamma_dte"]) & (d["px_n"].fillna(0) > 0)
+    fl = [f"f_{k}" for k in ZH_FLAGS if k in enabled]
+    d["score"] = d[fl].fillna(False).astype(int).sum(axis=1) if fl else 0
+    d["n_enabled"] = len(fl)
+    d["which"] = d[fl].apply(lambda r: ", ".join(ZH_FLAGS[c[2:]] for c in fl if bool(r[c])), axis=1) if fl else ""
+    return d.drop(columns="_k")
+
+
+def zh_underlying(cfg, sym, spot):
+    out = {"spot": spot, "atr": 0.0, "atr_avg": 0.0, "R1": np.inf, "S1": -np.inf, "PDH": np.nan, "PDL": np.nan, "bounce_up": False, "bounce_dn": False}
+    try:
+        df, _ex, _st, _m = load_for(cfg, sym, "5m", "5d")
+        if df is None:
+            return out
+        X = Ctx(df, "5m", 3)
+        pv = _pivots_prev(X)
+        a = X.atr(14)
+        out.update(atr=float(a[-1]), atr_avg=float(np.nanmean(a[-60:])), R1=float(pv["R1"][-1]), S1=float(pv["S1"][-1]),
+                   PDH=float(pv["PDH"][-1]), PDL=float(pv["PDL"][-1]))
+        out["bounce_up"] = bool(abs(X.l[-3:].min() - out["S1"]) <= 0.25 * out["atr"] and X.c[-1] > X.c[-2])
+        out["bounce_dn"] = bool(abs(X.h[-3:].max() - out["R1"]) <= 0.25 * out["atr"] and X.c[-1] < X.c[-2])
+        for k in ("R1", "S1"):
+            if not np.isfinite(out[k]):
+                out[k] = np.inf if k == "R1" else -np.inf
+    except Exception:
+        pass
+    return out
+
+
+def zh_state():
+    return st.session_state.setdefault("zh", {"hist": [], "pos": [], "trades": [], "log": [], "running": False, "last": None, "cand": None, "und": None, "msg": ""})
+
+
+def cb_zh_start():
+    z = zh_state()
+    z.update(running=True, hist=[], msg="started")
+
+
+def cb_zh_stop():
+    z = zh_state()
+    z["running"] = False
+    z["flatten"] = True
+
+
+def zh_close(z, p, px, why, now, cfg=None, orders=False, creds=None):
+    pnl = (px - p["entry"]) * p["qty"]
+    z["trades"].append({"Time out": now.strftime("%H:%M:%S"), "Time in": p["t_in"], "Instrument": f"{p['strike']:g} {p['side']}", "Qty": p["qty"],
+                        "Entry": round(p["entry"], 2), "Exit": round(px, 2), "P&L": round(pnl, 2), "Return %": round((px / p["entry"] - 1) * 100, 2),
+                        "Reason": why, "Confluences": p["why"]})
+    if orders and creds and p.get("secid"):
+        res = dhan_place({"creds": creds}, p["secid"], p["seg"], "SELL", p["qty"], "MARKET", "INTRADAY")
+        z["log"].append({"t": now.strftime("%H:%M:%S"), "action": f"SELL {p['strike']:g} {p['side']}", "ok": res["ok"], "resp": res["resp"][:140]})
+
+
+def zh_step(cfg, sym, sid, seg, expiry, P, enabled, need, ordp):
+    """One poll: fetch chain, update positions, look for new entries."""
+    z = zh_state()
+    now = datetime.now()
+    if z["last"] and (now - z["last"]).total_seconds() < 2.5:
+        return
+    spot, cur, err = zh_chain(cfg["creds"], sid, seg, expiry)
+    z["last"] = now
+    if cur is None:
+        z["msg"] = err
+        return
+    z["msg"] = ""
+    und = zh_underlying(cfg, sym, spot)
+    dte = max((pd.Timestamp(expiry).date() - now.date()).days, 0)
+    ltp = {(r.strike, r.side): r.ltp for r in cur.itertuples()}
+    # exits (tick based: SL before target)
+    for p in list(z["pos"]):
+        px = ltp.get((p["strike"], p["side"]))
+        if px is None:
+            continue
+        p["ltp"], p["peak"] = px, max(p["peak"], px)
+        if ordp["trail"] and p["peak"] >= p["entry"] * (1 + ordp["trail_after"] / 100):
+            p["sl"] = max(p["sl"], p["peak"] * (1 - ordp["trail_pct"] / 100))
+        why = "SL" if px <= p["sl"] else ("Target" if px >= p["tg"] else ("EOD square-off" if now.strftime("%H:%M") >= ordp["eod"] else None))
+        if why or z.get("flatten"):
+            zh_close(z, p, px, why or "Stopped", now, cfg, ordp["dhan"], cfg["creds"])
+            z["pos"].remove(p)
+    z["flatten"] = False
+    hist = z["hist"]
+    stp_ = float(np.median(np.diff(np.sort(cur["strike"].unique())))) if cur["strike"].nunique() > 1 else 1.0
+    band = cur[(cur["strike"] - spot).abs() <= P["band"] * stp_]
+    band = band[(band["ltp"] >= P["pmin"]) & (band["ltp"] <= P["pmax"])]
+    d = zh_features(cur, hist, now, P, und, dte, enabled) if len(hist) else None
+    if d is not None:
+        d = d[d["strike"].isin(band["strike"].unique()) & (d["ltp"] >= P["pmin"]) & (d["ltp"] <= P["pmax"])]
+        d = d[((d["side"] == "CE") & (d["strike"] >= spot)) | ((d["side"] == "PE") & (d["strike"] <= spot))] if P["otm_only"] else d
+        z["cand"] = d.sort_values(["score", "ltp"], ascending=[False, True]).head(40)
+        if len(z["pos"]) < P["max_pos"] and now.strftime("%H:%M") < ordp["last_entry"] and not z.get("halt"):
+            good = d[d["score"] >= need].sort_values(["score", "vol_dn"], ascending=False)
+            for r in good.itertuples():
+                if len(z["pos"]) >= P["max_pos"]:
+                    break
+                if any(p["strike"] == r.strike and p["side"] == r.side for p in z["pos"]):
+                    continue
+                if z.get("cool", {}).get((r.strike, r.side), now - timedelta(days=1)) > now - timedelta(seconds=ordp["cool"]):
+                    continue
+                e = float(r.ltp)
+                pos = {"strike": r.strike, "side": r.side, "entry": e, "ltp": e, "peak": e, "qty": ordp["qty"], "sl": e * (1 - ordp["sl_pct"] / 100),
+                       "tg": e * ordp["tg_x"], "t_in": now.strftime("%H:%M:%S"), "why": r.which, "secid": r.secid,
+                       "seg": "BSE_FNO" if index_name(sym) == "SENSEX" else "NSE_FNO"}
+                z["pos"].append(pos)
+                z.setdefault("cool", {})[(r.strike, r.side)] = now
+                if ordp["dhan"] and r.secid:
+                    res = dhan_place({"creds": cfg["creds"]}, r.secid, pos["seg"], "BUY", pos["qty"], "MARKET", "INTRADAY")
+                    z["log"].append({"t": now.strftime("%H:%M:%S"), "action": f"BUY {r.strike:g} {r.side}", "ok": res["ok"], "resp": res["resp"][:140]})
+    hist.append((now, cur))
+    cutoff = now - timedelta(seconds=max(P["n_min"] * 60, P["n_sec"]) * 2 + 60)
+    z["hist"] = [(t, f) for t, f in hist if t >= cutoff]
+    z["und"] = {"spot": spot, "dte": dte, **{k: und[k] for k in ("atr", "atr_avg", "R1", "S1")}}
+
+
+def tab_zerohero(cfg):
+    st.subheader("💥 Zero Hero (options)")
+    st.caption("Looks for cheap, out-of-the-money options that are starting to explode. Each strike is scored on a set of **confluences** - IV, OI, N-minute change in OI, "
+               "volume, N-second volume burst, premium change, support / resistance, ATR and gamma - and a trade is taken only when at least the number of confluences you set "
+               "agree. Needs live option-chain data from **Dhan** (Yahoo has no usable Indian option chain); it polls the chain (Dhan allows ≈ 1 request / 3 s) and keeps its own "
+               "short history to compute the N-second / N-minute changes. Options only - this strategy is not part of optimisation, the screener or the backtester.")
+    sym, _lab = ticker_single("zh")
+    res = dhan_resolve_underlying(sym) if not is_pair(sym) else None
+    creds = cfg["creds"]
+    if not res:
+        st.warning(f"{sym}: Dhan option chains are available for NIFTY / BANKNIFTY / SENSEX / FINNIFTY and NSE F&O stocks only.")
+        return
+    sid, seg, _ = res
+    ready = bool(creds.get("client_id") and creds.get("token"))
+    if not ready:
+        st.warning("Enter your Dhan client id / token in the sidebar (tick 'Use Dhan data'). Nothing will be traded in paper mode without live chain data.")
+    z = zh_state()
+    exps = st.session_state.setdefault("zh_exps", {})
+    if ready and sym not in exps:
+        exps[sym], _e = zh_expiries(creds, sid, seg)
+    elist = exps.get(sym) or [str(expiry_on_or_after(pd.Timestamp.now(tz=IST).date(), sym, "Weekly"))]
+    a = st.columns(5)
+    expiry = w_sel("Expiry", f"zh_exp_{slug(sym)}", [str(e) for e in elist], str(elist[0]), box=a[0])
+    poll = w_num("Poll every (s)", "zh_poll", 3, box=a[1], min_value=3)
+    n_sec = w_num("N seconds (volume / premium burst)", "zh_nsec", 30, box=a[2], min_value=3)
+    n_min = w_num("N minutes (OI change)", "zh_nmin", 1, box=a[3], min_value=1)
+    band = w_num("Strikes each side of spot", "zh_band", 12, box=a[4], min_value=1)
+    en_all = list(ZH_FLAGS)
+    en = st.multiselect("Confluences to use", en_all, default=en_all, format_func=lambda k: ZH_FLAGS[k], key="zh_en")
+    need = w_num(f"Confluences required (of {len(en)} enabled)", "zh_need", min(5, max(len(en), 1)), min_value=1, max_value=max(len(en), 1))
+    with st.expander("Confluence thresholds"):
+        t = st.columns(5)
+        P = dict(ZH_DEFAULT)
+        P["iv_pct"] = w_num("IV rise over N min (vol points)", "zh_t_iv", 1.0, box=t[0], min_value=0.0, step=0.1)
+        P["oi_pct"] = w_num("OI vs prev. close ≥ %", "zh_t_oi", 5.0, box=t[1], min_value=0.0, step=0.5)
+        P["oi_n_pct"] = w_num("|OI change| in N min ≥ %", "zh_t_oin", 1.0, box=t[2], min_value=0.0, step=0.1)
+        P["vol_x"] = w_num("Volume ≥ × band average", "zh_t_vol", 2.0, box=t[3], min_value=0.0, step=0.1)
+        P["vol_n_x"] = w_num("N-sec volume ≥ × normal rate", "zh_t_voln", 3.0, box=t[4], min_value=0.0, step=0.5)
+        t2 = st.columns(5)
+        P["px_pct"] = w_num("Premium rise over N sec ≥ %", "zh_t_px", 4.0, box=t2[0], min_value=0.0, step=0.5)
+        P["atr_x"] = w_num("ATR(14, 5m) ≥ × its 60-bar mean", "zh_t_atr", 1.1, box=t2[1], min_value=0.0, step=0.05)
+        P["gamma_q"] = w_num("Gamma percentile (0-1) ≥", "zh_t_gq", 0.8, box=t2[2], min_value=0.0, max_value=1.0, step=0.05)
+        P["gamma_dte"] = w_num("Gamma blast only if days to expiry ≤", "zh_t_gd", 3, box=t2[3], min_value=0)
+        P["otm_only"] = w_chk("OTM strikes only", "zh_otm", True, box=t2[4])
+    with st.expander("Entry filter, risk & orders (all editable)", expanded=True):
+        r = st.columns(5)
+        P["pmin"] = w_num("Premium min (₹)", "zh_pmin", 2.0, box=r[0], min_value=0.0, step=0.5)
+        P["pmax"] = w_num("Premium max (₹)", "zh_pmax", 40.0, box=r[1], min_value=0.0, step=1.0)
+        P["max_pos"] = w_num("Max open positions", "zh_maxpos", 1, box=r[2], min_value=1)
+        lot = default_qty(sym, "Index options")
+        qty = w_num("Quantity (units)", f"zh_qty_{slug(sym)}", int(lot), box=r[3], min_value=1)
+        cool = w_num("Cool-down per strike (s)", "zh_cool", 300, box=r[4], min_value=0)
+        r2 = st.columns(5)
+        sl_pct = w_num("SL % of premium", "zh_sl", 40.0, box=r2[0], min_value=1.0, max_value=100.0, step=1.0)
+        tg_x = w_num("Target (× entry premium)", "zh_tg", 2.0, box=r2[1], min_value=1.01, step=0.1)
+        trail = w_chk("Trail SL after profit", "zh_trail", True, box=r2[2])
+        trail_after = w_num("Start trailing at +% ", "zh_tra", 30.0, box=r2[3], min_value=0.0, step=5.0)
+        trail_pct = w_num("Trail distance % of peak", "zh_trp", 25.0, box=r2[4], min_value=1.0, step=1.0)
+        r3 = st.columns(4)
+        eod = r3[0].text_input("Square off at (HH:MM, local)", "15:15", key="zh_eod")
+        last_entry = r3[1].text_input("No new entries after", "15:00", key="zh_last")
+        dhan_on = w_chk("Send real BUY / SELL orders to Dhan (otherwise paper)", "zh_dhan", False, box=r3[2])
+        if dhan_on:
+            st.warning("Real orders will be placed with MARKET / INTRADAY product at the quantity above. Check the security ids and your risk before enabling.")
+    P.update(band=int(band), n_sec=int(n_sec), n_min=int(n_min))
+    ordp = {"qty": int(qty), "sl_pct": sl_pct, "tg_x": tg_x, "trail": trail, "trail_after": trail_after, "trail_pct": trail_pct, "eod": eod, "last_entry": last_entry,
+            "cool": cool, "dhan": bool(dhan_on and ready)}
+    c = st.columns(4)
+    c[0].button("▶ Start scanning", type="primary", on_click=cb_zh_start, disabled=z["running"] or not ready or not en, key="zh_start")
+    c[1].button("⏹ Stop (square off)", on_click=cb_zh_stop, disabled=not z["running"], key="zh_stop")
+    if c[2].button("🧹 Clear history", key="zh_clear", disabled=z["running"]):
+        z.update(trades=[], log=[], cand=None, hist=[], pos=[])
+
+    def panel():
+        if z["running"]:
+            zh_step(cfg, sym, sid, seg, expiry, P, en, int(need), ordp)
+        elif z.get("flatten") and z["pos"]:
+            zh_step(cfg, sym, sid, seg, expiry, P, en, int(need), ordp)
+        if z["msg"] and z["msg"] != "started":
+            st.error(z["msg"])
+        u = z.get("und")
+        if u:
+            m = st.columns(5)
+            m[0].metric("Spot", f"{u['spot']:,.2f}")
+            m[1].metric("Days to expiry", u["dte"])
+            m[2].metric("ATR(14, 5m)", f"{u['atr']:.1f}")
+            m[3].metric("Snapshots held", len(z["hist"]))
+            m[4].metric("Open P&L", f"₹{sum((p['ltp'] - p['entry']) * p['qty'] for p in z['pos']):,.0f}")
+        if z["running"] and len(z["hist"]) < 2:
+            st.info("Collecting the first snapshots - the N-second / N-minute changes need a little history.")
+        if z["pos"]:
+            st.markdown("**Open positions**")
+            st.dataframe(pd.DataFrame([{"Instrument": f"{p['strike']:g} {p['side']}", "Qty": p["qty"], "Entry": round(p["entry"], 2), "LTP": round(p["ltp"], 2),
+                                        "SL": round(p["sl"], 2), "Target": round(p["tg"], 2), "P&L": round((p["ltp"] - p["entry"]) * p["qty"], 2),
+                                        "Since": p["t_in"], "Why": p["why"]} for p in z["pos"]]), hide_index=True, **STRETCH)
+        cd = z.get("cand")
+        if cd is not None and len(cd):
+            st.markdown(f"**Candidates** (score = confluences met, need ≥ {int(need)})")
+            show = cd[["strike", "side", "ltp", "score", "n_enabled", "px_n", "vol_dn", "oi_dm_pct", "oi_day_pct", "iv", "gamma", "which"]].rename(columns={
+                "strike": "Strike", "side": "Side", "ltp": "LTP", "score": "Score", "n_enabled": "of", "px_n": f"Δprice % ({int(n_sec)}s)", "vol_dn": f"Δvolume ({int(n_sec)}s)",
+                "oi_dm_pct": f"ΔOI % ({int(n_min)}m)", "oi_day_pct": "OI vs prev %", "iv": "IV", "gamma": "Gamma", "which": "Confluences met"})
+            st.dataframe(show.round(3), hide_index=True, **STRETCH)
+        if z["trades"]:
+            tr = pd.DataFrame(z["trades"])
+            st.markdown(f"**Closed trades** - total P&L ₹{tr['P&L'].sum():,.2f}")
+            st.dataframe(tr, hide_index=True, **STRETCH)
+            downloads(tr, "zero_hero_trades", "zh_dl")
+        if z["log"]:
+            st.markdown("**Dhan order log**")
+            st.dataframe(pd.DataFrame(z["log"]), hide_index=True, **STRETCH)
+    st.fragment(run_every=int(poll) if z["running"] else None)(panel)()
+    st.caption("Educational tool, not investment advice. Far-OTM options lose their whole premium most of the time; paper-trade first. Thresholds are starting points, not "
+               "optimised values - tune them to the instrument. The chain endpoint is rate limited; data quality (OI refresh, Greeks) is whatever Dhan returns.")
+
+
+def tab_straddle(cfg):
+    st.subheader("🎭 Straddle analysis")
+    st.caption("How much a straddle (ATM CE + ATM PE) costs on day 1 of an expiry cycle and how that premium decays until expiry. "
+               "Day 1 = the day after the previous expiry. Choose the data source below.")
+    sym, _lab = ticker_single("sa")
+    c1, c2, c3 = st.columns(3)
+    src = c1.selectbox("Premium source", ["Model estimate (Black-Scholes, any ticker)", "Dhan actual premiums (expired options data)",
+                                          "Live option chain snapshot (yfinance)"], key="sa_src")
+    if src.startswith("Live"):
+        mx = c2.number_input("Expiries to read", min_value=1, value=8, step=1, key="sa_maxexp")
+        if st.button("▶ Read option chain", type="primary", key="sa_chain"):
+            with st.spinner("Reading the option chain (0.3 s throttled)…"):
+                st.session_state["sa_snap"] = (sym,) + yf_chain_snapshot(sym, int(mx))
+        snap = st.session_state.get("sa_snap")
+        if snap:
+            s_, df, spot = snap
+            if df is None:
+                st.warning(spot)
+            else:
+                st.success(f"{s_}: spot {spot:,.2f}. Each row = the ATM straddle of one listed expiry today (a snapshot - yfinance has no option history).")
+                st.dataframe(df, hide_index=True, **STRETCH)
+                downloads(df, f"straddle_chain_{slug(s_)}", "sa_snapdl")
+                fg = go.Figure(go.Bar(x=df["Expiry"], y=df["% of spot"], marker_color="#4fc3f7", text=df["% of spot"], textposition="outside"))
+                fg.update_layout(template="plotly_dark", height=340, title="ATM straddle cost as % of spot, by expiry",
+                                 margin=dict(l=10, r=10, t=40, b=10))
+                st.plotly_chart(fg, key="sa_snapfig", **STRETCH)
+        return
+    kind = c2.selectbox("Expiry type", ["Weekly", "Monthly"], index=1 if not is_indian(sym) else 0, key="sa_kind")
+    back = c3.number_input("Cycles back (0 = upcoming expiry)", min_value=0, value=0, step=1, key="sa_back")
+    today = pd.Timestamp.now(tz=IST).date()
+    start, expiry = expiry_cycle(sym, kind, int(back), today)
+    o1, o2 = st.columns([1, 3])
+    ov = o1.checkbox("Override dates", value=False, key="sa_ovr")
+    if ov:
+        d1, d2 = o2.columns(2)
+        start = d1.date_input("Day 1 (start)", value=start, key="sa_d1")
+        expiry = d2.date_input("Expiry date", value=expiry, key="sa_d2")
+    st.info(f"Cycle: **{start}** (day 1) → **{expiry}** (expiry, 15:30 IST) · {(expiry - start).days + 1} calendar days. "
+            "Expiry weekdays follow current exchange conventions (NSE Tue, BSE Sensex Thu, others Fri); holidays shift them - use *Override dates* if needed.")
+    qty0 = default_qty(sym, auto_segment(sym))
+    q1, q2 = st.columns(2)
+    qty = q1.number_input("Quantity for P&L (lot size × lots)", min_value=1, value=int(cfg["qty"] if cfg["qty"] else qty0), step=1, key="sa_qty")
+    if src.startswith("Model"):
+        m1, m2, m3, m4 = st.columns(4)
+        tf = m1.selectbox("Resolution", ["1d", "1h", "15m"], index=1, key="sa_tf")
+        win = m2.number_input("Realised-vol window (days)", min_value=2, value=20, step=1, key="sa_win")
+        mult = m3.number_input("IV = realised vol ×", min_value=0.1, value=1.0, step=0.05, key="sa_mult")
+        rate = m4.number_input("Risk-free rate %", min_value=0.0, value=6.5, step=0.25, key="sa_rate") / 100
+        fx = st.checkbox("Use a fixed IV instead", value=False, key="sa_fxon")
+        fixed = st.number_input("Fixed IV %", min_value=1.0, value=15.0, step=0.5, key="sa_fx") if fx else 0.0
+        if st.button("▶ Analyse straddle", type="primary", key="sa_run"):
+            with st.spinner("Loading prices and pricing the straddle…"):
+                span = (today - start).days + int(win) * 2 + 15
+                dfp, _, _, msg = load_for(cfg, sym, tf, pick_period(tf, span))
+                dfd, _, _, msg2 = load_for(cfg, sym, "1d", pick_period("1d", span + 40))
+                if dfp is None or dfd is None:
+                    st.session_state["sa_res"] = {"error": msg or msg2 or "no data"}
+                else:
+                    vol = hist_vol(dfd["close"], int(win))
+                    spot_first = dfp[dfp.index >= pd.Timestamp(start).tz_localize(IST)]
+                    if spot_first.empty and pd.Timestamp(start) <= pd.Timestamp(today):
+                        st.session_state["sa_res"] = {"error": f"No {tf} candles loaded since {start}: this timeframe's history is too short for that cycle - try 1d or fewer cycles back."}
+                    else:
+                        K0 = None
+                        if not spot_first.empty:
+                            K0 = round(float(spot_first["close"].iloc[0]) / strike_step(sym, float(spot_first["close"].iloc[0]))) * strike_step(sym, float(spot_first["close"].iloc[0]))
+                        stp = strike_step(sym, float(dfp["close"].iloc[-1]))
+                        r = straddle_model(dfp, vol, start, expiry, rate, float(mult), float(fixed), stp, K0)
+                        st.session_state["sa_res"] = ({"error": "No data inside this cycle."} if r is None else
+                                                      {"d": r[0], "K0": r[1], "sym": sym, "mode": "model", "start": start, "expiry": expiry, "qty": qty,
+                                                       "tf": tf, "msg": msg})
+    else:
+        cr = st.columns(3)
+        iv_ = cr[0].selectbox("Candle interval (min)", ["60", "15", "5", "1", "25"], key="sa_dtf")
+        ef = cr[1].selectbox("Expiry flag", ["WEEK", "MONTH"], index=0 if kind == "Weekly" else 1, key="sa_flag")
+        ec = cr[2].number_input("Expiry code (Dhan: 1 = nearest, 2 = next, 3 = far)", min_value=1, value=1, step=1, key="sa_code")
+        cred = cfg["creds"]
+        if not (cred["client_id"] and cred["token"]):
+            st.warning("Enter your Dhan client id and access token in the sidebar (tick *Use Dhan data*) to fetch actual option premiums.")
+        if st.button("▶ Fetch actual premiums from Dhan", type="primary", key="sa_run", disabled=not (cred["client_id"] and cred["token"])):
+            with st.spinner("Fetching expired-options data from Dhan (CALL + PUT, 0.3 s throttled)…"):
+                end = min(expiry, today)
+                d, msg = dhan_rolling(sym, cred, start, end, iv_, ef, int(ec))
+                if d is None:
+                    st.session_state["sa_res"] = {"error": msg}
+                else:
+                    d = d.copy()
+                    d["Projected"] = False
+                    st.session_state["sa_res"] = {"d": d, "K0": None, "sym": sym, "mode": "dhan", "start": start, "expiry": expiry, "qty": qty,
+                                                  "tf": f"{iv_}m", "msg": msg}
+    r = st.session_state.get("sa_res")
+    if not r:
+        return
+    if "error" in r:
+        st.error(r["error"])
+        return
+    d, K0 = r["d"], r["K0"]
+    if r.get("msg"):
+        st.caption(str(r["msg"]))
+    s0, sl_ = float(d["Straddle"].iloc[0]), float(d["Straddle"].iloc[-1])
+    real = d[~d["Projected"]]
+    now_v = float(real["Straddle"].iloc[-1])
+    spot0 = float(d["Spot"].iloc[0])
+    m = st.columns(5)
+    m[0].metric("Day-1 straddle", f"{s0:,.2f}", f"{s0 / spot0 * 100:.2f}% of spot")
+    m[1].metric("CE / PE on day 1", f"{d['CE'].iloc[0]:,.1f} / {d['PE'].iloc[0]:,.1f}")
+    if K0:
+        m[2].metric("Breakevens (expiry)", f"{K0 - s0:,.0f} – {K0 + s0:,.0f}")
+    else:
+        k_ = float(d["Strike (rolling ATM)"].iloc[0]) if "Strike (rolling ATM)" in d else spot0
+        m[2].metric("Day-1 breakevens", f"{k_ - s0:,.0f} – {k_ + s0:,.0f}")
+    m[3].metric("Latest actual / modelled", f"{now_v:,.2f}", f"{(now_v / s0 - 1) * 100:+.1f}% vs day 1")
+    m[4].metric("Short-straddle P&L now", f"{(s0 - now_v) * r['qty']:,.0f}")
+    lab = "Black-Scholes model" if r["mode"] == "model" else "Dhan actual premiums (rolling ATM)"
+    fg = straddle_fig(d, K0, f"{r['sym']} · {lab} · {r['start']} → {r['expiry']}", r["mode"] == "dhan", r["qty"])
+    st.plotly_chart(fg, key="sa_fig", **STRETCH)
+    if r["mode"] == "model":
+        st.caption("⚠ Model estimate: Black-Scholes with IV = realised volatility × multiplier (real option IV, skew, events and bid-ask are not captured). "
+                   "Strike is fixed at the day-1 ATM; the grey dashed line re-centres the ATM strike every candle. Dotted = projection with spot held at the last price. "
+                   "For real traded premiums choose the Dhan source.")
+    show = d.copy()
+    show.index = [fmt_ts(i) for i in show.index]
+    show.index.name = "Time (IST)"
+    show = show.reset_index()
+    st.dataframe(show.round(4), hide_index=True, height=360, **STRETCH)
+    downloads(show.round(4), f"straddle_{slug(r['sym'])}_{r['start']}_{r['expiry']}", "sa_dl")
+
+
 def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
@@ -4560,8 +7039,9 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
-                                      "🔎 Screener", "📊 Chart analysis"])
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+                                                            "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
+                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero"])
     with t1:
         tab_backtest(cfg)
     with t2:
@@ -4574,6 +7054,16 @@ def main():
         tab_screener(cfg)
     with t6:
         tab_analysis(cfg)
+    with t7:
+        tab_straddle(cfg)
+    with t8:
+        tab_rule16(cfg)
+    with t9:
+        tab_optprob(cfg)
+    with t10:
+        tab_scv(cfg)
+    with t11:
+        tab_zerohero(cfg)
 
 
 main()
