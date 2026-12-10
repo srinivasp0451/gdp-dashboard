@@ -2579,7 +2579,7 @@ def returns_section(tr, key, title="📈 Returns"):
     fg.add_trace(go.Scatter(x=t.iloc[:, 0], y=t["Compounded return %"], name="Compounded %", line=dict(color="#4fc3f7", width=2)), secondary_y=True)
     fg.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.12),
                      xaxis=dict(type="category"))
-    st.plotly_chart(fg, key=f"{key}_retfig", **STRETCH)
+    st.plotly_chart(brighten(fg), key=f"{key}_retfig", **STRETCH)
     st.dataframe(t, hide_index=True, **STRETCH)
     downloads(t, f"returns_{f.lower()}", f"{key}_ret")
 
@@ -3420,6 +3420,20 @@ def rbreaks(sym, tf):
     return rb
 
 
+WHITE = "#ffffff"
+
+
+def brighten(fig):
+    """Pure-white chart text (axis values, titles, legend, level labels) - the dark template's default grey is hard to read."""
+    fig.update_layout(font=dict(color=WHITE), title_font=dict(color=WHITE), legend=dict(font=dict(color=WHITE)))
+    fig.update_xaxes(tickfont=dict(color=WHITE), title_font=dict(color=WHITE))
+    fig.update_yaxes(tickfont=dict(color=WHITE), title_font=dict(color=WHITE))
+    for a_ in fig.layout.annotations:
+        if not (a_.font and a_.font.color):
+            a_.font = dict(color=WHITE, size=(a_.font.size if a_.font and a_.font.size else 11))
+    return fig
+
+
 def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, max_bars=1500, uirev="x"):
     d = df.iloc[-max_bars:]
     off = len(df) - len(d)
@@ -3451,7 +3465,7 @@ def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, 
     fig.update_layout(title=title, template="plotly_dark", height=height, margin=dict(l=10, r=10, t=40, b=10),
                       xaxis_rangeslider_visible=False, uirevision=uirev, legend=dict(orientation="h", y=1.02, x=0),
                       xaxis=dict(rangebreaks=rbreaks(sym, tf)))
-    return fig
+    return brighten(fig)
 
 
 def to_excel(df):
@@ -4904,7 +4918,7 @@ def ca_figure(df, X, start, sel, title, sym, tf, levels=None, show_bars=250, hei
                       legend=dict(orientation="h", y=1.02, x=0, font=dict(size=11)))
     fig.update_xaxes(rangebreaks=rbreaks(sym, tf), rangeslider_visible=False, gridcolor="rgba(255,255,255,0.05)",
                      showspikes=True, spikemode="across", spikethickness=1, spikecolor="#666")
-    return fig
+    return brighten(fig)
 
 
 
@@ -6515,7 +6529,7 @@ def tab_optprob(cfg):
     fg.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=30, b=10),
                      legend=dict(orientation="h", y=1.1, x=0))
     fg.update_yaxes(showgrid=False, secondary_y=True, visible=False)
-    st.plotly_chart(fg, key=f"pp_chart_{s}", **STRETCH)
+    st.plotly_chart(brighten(fg), key=f"pp_chart_{s}", **STRETCH)
     downloads(pd.DataFrame(rows), f"option_probability_{s}", "pp_dl")
     st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
                "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
@@ -6617,7 +6631,7 @@ def scv_figure(d, title, n, height=760):
     fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=height,
                       xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=60, b=10), legend=dict(orientation="h", y=1.04, x=0), bargap=0.1)
     fig.update_xaxes(gridcolor="rgba(255,255,255,0.05)", rangebreaks=[dict(bounds=["sat", "mon"])])
-    return fig
+    return brighten(fig)
 
 
 def scv_load(cfg, sym, tf, days):
@@ -7050,7 +7064,7 @@ def tab_straddle(cfg):
                 fg = go.Figure(go.Bar(x=df["Expiry"], y=df["% of spot"], marker_color="#4fc3f7", text=df["% of spot"], textposition="outside"))
                 fg.update_layout(template="plotly_dark", height=340, title="ATM straddle cost as % of spot, by expiry",
                                  margin=dict(l=10, r=10, t=40, b=10))
-                st.plotly_chart(fg, key="sa_snapfig", **STRETCH)
+                st.plotly_chart(brighten(fg), key="sa_snapfig", **STRETCH)
         return
     kind = c2.selectbox("Expiry type", ["Weekly", "Monthly"], index=1 if not is_indian(sym) else 0, key="sa_kind")
     back = c3.number_input("Cycles back (0 = upcoming expiry)", min_value=0, value=0, step=1, key="sa_back")
@@ -7140,7 +7154,7 @@ def tab_straddle(cfg):
     m[4].metric("Short-straddle P&L now", f"{(s0 - now_v) * r['qty']:,.0f}")
     lab = "Black-Scholes model" if r["mode"] == "model" else "Dhan actual premiums (rolling ATM)"
     fg = straddle_fig(d, K0, f"{r['sym']} · {lab} · {r['start']} → {r['expiry']}", r["mode"] == "dhan", r["qty"])
-    st.plotly_chart(fg, key="sa_fig", **STRETCH)
+    st.plotly_chart(brighten(fg), key="sa_fig", **STRETCH)
     if r["mode"] == "model":
         st.caption("⚠ Model estimate: Black-Scholes with IV = realised volatility × multiplier (real option IV, skew, events and bid-ask are not captured). "
                    "Strike is fixed at the day-1 ATM; the grey dashed line re-centres the ATM strike every candle. Dotted = projection with spot held at the last price. "
