@@ -1792,7 +1792,10 @@ IMMEDIATE = {
                           ("up_pct", "Up %", 1.0), ("up_act", "On up move", ["Buy", "Sell", "None"]),
                           ("dn_pct", "Down %", 1.0), ("dn_act", "On down move", ["Sell", "Buy", "None"])],
     STRADDLE: [("kind", "Mode", ["Straddle (ATM CE + ATM PE)", "Strangle (OTM CE + OTM PE)"]),
-               ("otm", "Strangle: strikes OTM on each side", 2), ("repeat", "Re-enter after both legs exit (live)", False)],
+               ("otm", "Strangle: strikes OTM on each side", 2), ("repeat", "Re-enter after both legs exit", False),
+               ("cycle", "Expiry used for the premium model", ["Weekly", "Monthly"]),
+               ("iv", "IV % for the premium model (0 = auto, from realised volatility)", 0.0),
+               ("rate", "Risk-free rate % (premium model)", 6.5)],
 }
 STRAT_NAMES = list(IMMEDIATE.keys()) + list(STRATS.keys()) + ["Hybrid"]
 _ACT = {"Buy": 1, "Sell": -1, "None": 0}
@@ -2462,7 +2465,9 @@ def charges(cfg, side, entry, exit_, qty):
     key = SEG_COST.get(cfg["segment"])
     if not cfg["costs_on"] or key is None:
         return 0.0
-    if key == "options":
+    if key == "options" and cfg.get("prem_native"):          # entry / exit are already option premiums (straddle legs)
+        buy, sell = entry * qty, exit_ * qty
+    elif key == "options":
         p0 = cfg["opt_prem"]
         p1 = max(p0 + (exit_ - entry) * side * cfg["opt_delta"], 0.05)
         buy, sell = p0 * qty, p1 * qty
@@ -2493,23 +2498,85 @@ def fmt_ts(ts):
     return ts.strftime("%Y-%m-%d %H:%M:%S")
 
 
+BARS_PER_YEAR = {"1d": 252.0, "3d": 84.0, "1wk": 52.0, "1mon": 12.0}
+
+
+def st_strikes(sym, spot, P):
+    """(CE strike, PE strike): ATM for a straddle, ± n steps for a strangle."""
+    step = float(strike_step(sym, spot))
+    atm = round(spot / step) * step
+    k = int(P["otm"]) if str(P["kind"]).startswith("Strangle") else 0
+    return atm + k * step, atm - k * step
+
+
+def st_expiry_dt(sym, ts, P):
+    e = expiry_on_or_after(pd.Timestamp(ts).tz_convert(IST).date() if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts).date(), sym, P["cycle"])
+    return pd.Timestamp(e).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30)
+
+
+def st_iv(X, P, upto):
+    """IV used by the premium model: the user's value, else annualised realised volatility of the last ≤400 bars (clamped 8-80 %)."""
+    if float(P["iv"]) > 0:
+        return float(P["iv"]) / 100.0
+    c = X.c[max(0, upto - 400): upto + 1]
+    if len(c) < 12:
+        return 0.2
+    r = np.diff(np.log(c[c > 0]))
+    m = TF_MIN.get(X.tf, 1440)
+    per_year = 252.0 * 375.0 / m if m < 1440 else BARS_PER_YEAR.get(X.tf, 252.0)
+    return float(np.clip(np.nanstd(r, ddof=1) * math.sqrt(per_year), 0.08, 0.80))
+
+
+def st_prem_df(idx, o, h, l, c, K, leg, exp_dt, iv, rate, tf):
+    """Premium OHLC of one option leg from the underlying's OHLC (Black-Scholes; premium is monotonic in spot, so the leg's
+    high / low come from the extreme spot of each bar). Time decay uses the bar's own timestamp; expired → intrinsic value."""
+    t = pd.DatetimeIndex(idx)
+    yr = 365.0 * 86400.0
+    T_o = np.asarray((exp_dt - t).total_seconds(), float) / yr
+    T_c = T_o - TF_MIN.get(tf, 1) * 60.0 / yr
+    f = (lambda S, T: bs_straddle(S, K, T, iv, rate)[0]) if leg == "CE" else (lambda S, T: bs_straddle(S, K, T, iv, rate)[1])
+    po, ph, pl, pc = f(o, T_o), f(h, T_o), f(l, T_o), f(c, T_c)
+    allp = np.vstack([po, ph, pl, pc])
+    return pd.DataFrame({"open": po, "high": allp.max(axis=0), "low": allp.min(axis=0), "close": pc, "volume": 1.0}, index=t)
+
+
+def st_leg_ctx(X, cfg, leg, K, exp_dt, iv, a=0, b=None):
+    b = X.n if b is None else b
+    d = st_prem_df(X.t[a:b], X.o[a:b], X.h[a:b], X.l[a:b], X.c[a:b], K, leg, exp_dt, iv, cfg["sp"][STRADDLE]["rate"] / 100.0, X.tf)
+    return Ctx(d, X.tf, cfg["swing_k"])
+
+
 def straddle_backtest(X, cfg, start):
-    """Delta-1 proxy on the underlying: CE leg = long, PE leg = short, both entered together at the open of the next candle,
-    each managed with the configured SL / target / activation / scaling. Ignores option premium, theta and IV."""
-    n, rep_ = X.n, bool(cfg["sp"][STRADDLE].get("repeat"))
+    """BUY CE + BUY PE together (both LONG premium) at the open of the next candle. Premiums come from a Black-Scholes model driven by the
+    underlying (strike = ATM / n steps OTM, nearest weekly or monthly expiry, IV = your value or realised volatility, time decay included).
+    Each leg is managed in PREMIUM points / ₹ with the configured SL / target / trailing / activation / scaling; both legs are squared off at
+    expiry. The combined P&L of a straddle is therefore the sum of its two legs."""
+    P = cfg["sp"][STRADDLE]
+    n, rep_ = X.n, bool(P.get("repeat"))
+    cfgp = {**cfg, "prem_native": True}
     out, j = [], start
     while j < n - 1:
+        eb = j + 1
+        kc, kp = st_strikes(cfg["sym"], X.o[eb], P)
+        exp_dt = st_expiry_dt(cfg["sym"], X.t[eb], P)
+        iv = st_iv(X, P, j)
+        end = int(min(n, max(X.t.searchsorted(exp_dt, side="right"), eb + 2)))
+        s0 = max(j - 250, 0)
         kxs, got = [], 0
-        for side, leg in ((1, "CE"), (-1, "PE")):
-            sg = np.zeros(n, np.int8)
-            sg[j] = side
-            for t in simulate(X, sg, j, cfg, None, kxs):
-                t["Leg"] = leg
+        for leg, K in (("CE", kc), ("PE", kp)):
+            Xp = st_leg_ctx(X, cfg, leg, K, exp_dt, iv, s0, end)
+            sg = np.zeros(Xp.n, np.int8)
+            sg[j - s0] = 1
+            for t in simulate(Xp, sg, j - s0, cfgp, None, kxs):
+                t.update({"Leg": leg, "Strike": K, "Recommendation": f"BUY {leg}", "IV %": round(iv * 100, 2),
+                          "Spot at entry": round(float(X.o[eb]), 2), "Expiry": str(exp_dt.date())})
+                if t["Exit Reason"] == "End of data" and end < n:
+                    t["Exit Reason"] = "Expiry square-off"
                 out.append(t)
                 got += 1
         if not got or not rep_:
             break
-        j = max(kxs)
+        j = max(max(kxs) + s0, j + 1)
         if j >= n - 1:
             break
     out.sort(key=lambda t: (t["Entry Time (IST)"], t.get("Leg", "")))
@@ -3222,10 +3289,11 @@ def render_sidebar():
             if strategy in ("Simple Buy", "Simple Sell"):
                 st.caption("Enters immediately on start; exits only via SL / target.")
             if strategy == STRADDLE:
-                st.info("Buys a CE **and** a PE together at Start (works on any ticker). With Dhan orders + an options "
-                        "segment it sends real CE/PE orders; otherwise it runs as paper legs on the underlying and can also be "
-                        "back-tested (delta-1 proxy). Each leg is its own trade: CE = long, PE = short, with the SL / target / "
-                        "activation / scaling set below.")
+                st.info("Buys a CE **and** a PE together (both LONG premium; works on any ticker). Premiums come from a Black-Scholes model driven by the "
+                        "underlying (strike ATM / n steps OTM, nearest weekly or monthly expiry, IV = your value or realised volatility, time decay "
+                        "included); with Dhan orders + an options segment live trading sends real CE/PE orders and uses the real option LTP. "
+                        "SL / target / trailing / activation / scaling below apply to each leg in **premium points / ₹**; the straddle's P&L is the sum "
+                        "of both legs. Both legs are squared off at expiry.")
         elif strategy == "Hybrid":
             st.session_state.setdefault("sb_hy_sel", ["EMA/SMA Crossover", "RSI 60/40"])
             st.session_state["sb_hy_sel"] = [x for x in st.session_state["sb_hy_sel"] if x in STRATS]
@@ -3611,9 +3679,9 @@ def tab_backtest(cfg):
     st.subheader("🧪 Backtesting")
     st.dataframe(pd.DataFrame([cfg_summary(cfg)]), hide_index=True, **STRETCH)
     if cfg["strategy"] == STRADDLE:
-        st.info("Straddle / Strangle back-test is a **delta-1 proxy on the underlying**: CE leg = long, PE leg = short, both entered "
-                "together at the next candle's open, each leg with its own SL / target. Option premium, theta and IV are not modelled - "
-                "use it to study the SL / target / scaling behaviour on any ticker.")
+        st.info("Straddle / Strangle back-test: **BUY CE + BUY PE** at the next candle's open, priced with a **Black-Scholes premium model** driven by "
+                "the underlying (time decay included, constant IV = your value or realised volatility, no skew, no bid-ask). SL / target are in "
+                "premium points; both legs are squared off at expiry. Real option prices will differ - treat it as a model study, not a P&L record.")
     st.caption("Rules: signal on candle N → entry at N+1 open · long: low vs SL first, then high vs target · "
                "short: high vs SL first, then low vs target (conservative, no tick data).")
     if st.button("▶ Run backtest", type="primary", key="bt_run"):
@@ -3640,7 +3708,7 @@ def tab_backtest(cfg):
     if len(r["tr"]):
         show_cols = ["Entry Time (IST)", "Exit Time (IST)", "Recommendation", "Entry Price", "Exit Price", "SL Price",
                      "Target Price", "Signal Candle Open", "Signal Candle High", "Signal Candle Low",
-                     "Signal Candle Close", "Points", "Return %", "Net Return %", "Qty", "Adds", "Leg", "PnL", "Charges", "Net PnL", "Exit Reason"]
+                     "Signal Candle Close", "Points", "Return %", "Net Return %", "Qty", "Adds", "Leg", "Strike", "Spot at entry", "PnL", "Charges", "Net PnL", "Exit Reason"]
         if not c["scale"]["on"]:
             show_cols = [x for x in show_cols if x not in ("Qty", "Adds")]
         show_cols = [x for x in show_cols if x in r["tr"].columns]
@@ -3652,7 +3720,7 @@ def tab_backtest(cfg):
     st.markdown("#### Chart")
     ex = r["extras"]
     names = ["Ratio"] + ([ex["t1"][0], ex["t2"][0]] if ex else [])
-    figs = [candle_fig(r["df"], r["ov"], f"{c['sym']} ({c['tf']})", c["sym"], c["tf"], trades=r["tr"], uirev="bt")]
+    figs = [candle_fig(r["df"], r["ov"], f"{c['sym']} ({c['tf']})", c["sym"], c["tf"], trades=None if c["strategy"] == STRADDLE else r["tr"], uirev="bt")]
     if ex:
         for k in ("t1", "t2"):
             nm, d, ov = ex[k]
@@ -3699,12 +3767,15 @@ def cb_start(cfg):
         logmsg(L, bad)
         return
     L.update(running=True, cfg=copy.deepcopy(cfg), last_sig_ts=None, armed={}, fired=False, err=None, first=True,
-             started=pd.Timestamp.now(tz=IST), pos=None, pos2=None)
+             started=pd.Timestamp.now(tz=IST), pos=None, pos2=None, st=None)
+    if cfg["strategy"] == STRADDLE:
+        L["cfg"]["prem_native"] = True
     logmsg(L, f"Live started: {cfg['sym']} {cfg['tf']} {cfg['strategy']}")
     if cfg["strategy"] == STRADDLE and (not cfg["dhan_orders"] or "options" not in cfg["segment"]):
         L["cfg"]["dhan_orders"] = False
-        logmsg(L, "Straddle runs as PAPER legs on the underlying (CE = long, PE = short); no Dhan orders are sent. "
-                  "Enable Dhan orders + an options segment for real option orders.")
+        logmsg(L, "Straddle runs as PAPER legs: BUY CE + BUY PE, both priced with a Black-Scholes premium model driven by the live underlying "
+                  "(P&L = sum of both legs); no Dhan orders are sent. Enable Dhan orders + an options segment for real option orders "
+                  "(then the real option LTP is used).")
 
 
 def close_position(L, price, reason, slot="pos"):
@@ -3712,14 +3783,17 @@ def close_position(L, price, reason, slot="pos"):
     if not p or cfg is None:
         return
     if cfg["dhan_orders"] and p.get("order"):
-        res = dhan_order_leg(cfg, p["side"], price, False, info=p["order"], qty=p["qty"])
+        res = dhan_order_leg(cfg, p.get("oside", p["side"]), price, False, info=p["order"], qty=p["qty"])
         L["order_log"].append({"when": fmt_ts(pd.Timestamp.now(tz=IST)), "leg": "EXIT", **{k: res.get(k) for k in ("ok", "resp")}})
     now = pd.Timestamp.now(tz=IST)
     rec = make_record(cfg, p, price, now, reason)
     rec.update({"Ticker": cfg["sym"], "Timeframe": cfg["tf"], "Strategy": cfg["strategy"],
-                "Leg": (("CE" if p["side"] == 1 else "PE") if cfg["strategy"] == STRADDLE else ""),
+                "Leg": (p.get("leg") or ("CE" if p["side"] == 1 else "PE")) if cfg["strategy"] == STRADDLE else "",
                 "Duration": str(now - pd.Timestamp(p["t_entry"])).split(".")[0]})
     rec["Entry Time (IST)"] = fmt_ts(p["t_entry"])
+    if p.get("leg"):
+        rec["Recommendation"] = f"BUY {p['leg']}"
+        rec["Strike"] = (L.get("st") or {}).get("K", {}).get(p["leg"])
     L["trades"].append(rec)
     L[slot] = None
     if not live_positions(L) and cfg["sp"].get(cfg["strategy"], {}).get("repeat"):
@@ -3734,7 +3808,7 @@ def cb_stop():
     L = live_state()
     for slot in ("pos", "pos2"):
         if L[slot] and L["ltp"] is not None:
-            close_position(L, L["ltp"], "Stopped by user", slot)
+            close_position(L, L[slot].get("px", L["ltp"]) if L[slot].get("leg") else L["ltp"], "Stopped by user", slot)
     L["running"] = False
     logmsg(L, "Live stopped")
 
@@ -3743,26 +3817,64 @@ def cb_square():
     L = live_state()
     for slot in ("pos", "pos2"):
         if L[slot] and L["ltp"] is not None:
-            close_position(L, L["ltp"], "Manual square-off", slot)
+            close_position(L, L[slot].get("px", L["ltp"]) if L[slot].get("leg") else L["ltp"], "Manual square-off", slot)
 
 
-def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos"):
+def st_prem_now(L, leg, spot, now):
+    """Model premium of one straddle leg at this instant."""
+    s_ = L["st"]
+    T = (s_["exp"] - now).total_seconds() / (365.0 * 86400.0)
+    c, p = bs_straddle(spot, s_["K"][leg], T, s_["iv"], s_["r"])
+    return float(c if leg == "CE" else p)
+
+
+def st_px(L, cfg, pos, spot, now):
+    """Price of a straddle leg: the real option LTP when Dhan orders are on and it can be read, else the model premium."""
+    if cfg["dhan_orders"] and pos.get("order"):
+        v = dhan_ltp(cfg["creds"], pos["order"]["seg"], pos["order"]["secid"])
+        if v:
+            return float(v)
+    return st_prem_now(L, pos["leg"], spot, now)
+
+
+def st_open(L, cfg, X, spot, now):
+    P = cfg["sp"][STRADDLE]
+    kc, kp = st_strikes(cfg["sym"], spot, P)
+    L["st"] = {"K": {"CE": kc, "PE": kp}, "exp": st_expiry_dt(cfg["sym"], now, P), "iv": st_iv(X, P, X.n - 1), "r": P["rate"] / 100.0}
+
+
+def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos", leg=None):
     now = pd.Timestamp.now(tz=IST)
     qty = cfg["dhan"]["qty"] if cfg["dhan_orders"] else cfg["qty"]
-    pos = open_pos(cfg, side, ltp, X, max(i_sig, 0), now, qty=qty)
+    spot, Xe, side_px = ltp, X, ltp
+    if leg:                                            # straddle leg: LONG premium of the CE / PE
+        s_ = L["st"]
+        Xe = st_leg_ctx(X, cfg, leg, s_["K"][leg], s_["exp"], s_["iv"])
+        side_px, side = st_prem_now(L, leg, spot, now), 1
+    pos = open_pos(cfg, side, side_px, Xe, max(i_sig, 0), now, qty=qty)
+    if pos is not None and leg:
+        pos.update(leg=leg, oside=1 if leg == "CE" else -1, px=side_px)
     if pos is None:
         logmsg(L, "Entry skipped: the selected SL type could not be computed (enable the SL-points fallback to always trade)")
         return
     pos["last_bar"] = X.t[-2] if X.n >= 2 else None
     pos["order"] = None
     if cfg["dhan_orders"]:
-        res = dhan_order_leg(cfg, side, ltp, True)
+        res = dhan_order_leg(cfg, pos.get("oside", side), spot, True)
         pos["order"] = res.get("info")
+        if leg and pos["order"]:                       # re-base the leg on the REAL option price
+            real = dhan_ltp(cfg["creds"], pos["order"]["seg"], pos["order"]["secid"])
+            if real:
+                p2 = open_pos(cfg, 1, float(real), Xe, max(i_sig, 0), now, qty=qty)
+                if p2 is not None:
+                    p2.update(leg=leg, oside=pos["oside"], px=float(real), last_bar=pos["last_bar"], order=pos["order"])
+                    pos = p2
         L["order_log"].append({"when": fmt_ts(now), "leg": "ENTRY", **{k: res.get(k) for k in ("ok", "resp")}})
         logmsg(L, f"Dhan entry order ok={res.get('ok')} {str(res.get('resp'))[:80]}")
     L[slot] = pos
-    logmsg(L, f"ENTRY {reco(side, cfg['segment'])} @ {ltp:.4f} SL={pos['sl']} TGT={pos['tgt']}")
-    for m in notify(cfg, f"ENTRY {cfg['sym']} {reco(side, cfg['segment'])}", f"price {ltp} SL {pos['sl']} target {pos['tgt']}"):
+    lab = f"BUY {leg} {L['st']['K'][leg]:g}" if leg else reco(side, cfg["segment"])
+    logmsg(L, f"ENTRY {lab} @ {pos['entry']:.4f} SL={pos['sl']} TGT={pos['tgt']}" + (f"  (spot {spot:.2f})" if leg else ""))
+    for m in notify(cfg, f"ENTRY {cfg['sym']} {lab}", f"price {pos['entry']} SL {pos['sl']} target {pos['tgt']}"):
         logmsg(L, m)
 
 
@@ -3837,31 +3949,42 @@ def live_tick(L):
         L["first"] = False
         if i >= 0:
             L["last_sig_ts"] = X.t[i]       # ignore signals that already fired before Start
+    now_ = pd.Timestamp.now(tz=IST)
     for slot in ("pos", "pos2"):
         pos = L[slot]
         if not pos:
             continue
-        r = check_exit(pos, ltp, ltp, None)                  # tick mode: SL/target vs LTP
+        Xl, px = X, ltp
+        if pos.get("leg") and L.get("st"):                    # straddle leg: everything runs on the option premium
+            s_ = L["st"]
+            px = st_px(L, cfg, pos, ltp, now_)
+            pos["px"] = px
+            if now_ >= s_["exp"]:
+                close_position(L, px, "Expiry square-off", slot)
+                continue
+            Xl = st_leg_ctx(X, cfg, pos["leg"], s_["K"][pos["leg"]], s_["exp"], s_["iv"])
+        r = check_exit(pos, px, px, None)                    # tick mode: SL/target vs LTP
         if r:
             close_position(L, r[0], r[1], slot)
             continue
-        adds = scale_adds(pos, cfg, ltp, ltp, None, fill=ltp)
+        adds = scale_adds(pos, cfg, px, px, None, fill=px)
         if adds:
-            live_adds(L, cfg, pos, adds, ltp)
-        price_trails(pos, ltp, ltp, cfg)
+            live_adds(L, cfg, pos, adds, px)
+        price_trails(pos, px, px, cfg)
         if i >= 1 and X.t[i] != pos["last_bar"]:
             pos["last_bar"] = X.t[i]
-            bar_trails(pos, X, i, cfg)
-            why = signal_exit(pos, X, i, cfg, sig)
+            bar_trails(pos, Xl, i, cfg)
+            why = signal_exit(pos, Xl, i, cfg, sig)
             if why:
-                close_position(L, ltp, why, slot)
+                close_position(L, px, why, slot)
     if not L["running"]:
         return
-    if cfg["strategy"] == STRADDLE:                          # CE (long) + PE (short) opened together, immediately
+    if cfg["strategy"] == STRADDLE:                          # BUY CE + BUY PE (both long premium) opened together, immediately
         if not live_positions(L) and not L["fired"]:
             L["fired"] = True
-            live_enter(L, cfg, X, 1, ltp, i, "pos")
-            live_enter(L, cfg, X, -1, ltp, i, "pos2")
+            st_open(L, cfg, X, ltp, pd.Timestamp.now(tz=IST))
+            live_enter(L, cfg, X, 1, ltp, i, "pos", leg="CE")
+            live_enter(L, cfg, X, 1, ltp, i, "pos2", leg="PE")
     elif L["pos"] is None:
         if cfg["strategy"] in IMMEDIATE:
             side = immediate_live(L, cfg, X, ltp)
@@ -3888,7 +4011,7 @@ def live_panel():
     poss, ltp, pos = live_positions(L), L["ltp"], L["pos"]
     is_st = bool(cfg and cfg["strategy"] == STRADDLE)
     if L["running"] and poss:
-        lab = " + ".join(reco(p["side"], cfg["segment"]) for p in poss)
+        lab = " + ".join((f"BUY {p['leg']}" if p.get("leg") else reco(p["side"], cfg["segment"])) for p in poss)
         st.success(f"🟢 **POSITION ACTIVE — {lab}**  ·  entered {fmt_ts(poss[0]['t_entry'])} IST")
     elif L["running"]:
         st.info("🔵 **Running — no open position, waiting for a signal**")
@@ -3907,21 +4030,27 @@ def live_panel():
     c[0].metric("LTP", _nz(ltp))
     if is_st:
         legs, tot = [], 0.0
-        for slot, nm in (("pos", "CE leg (long)"), ("pos2", "PE leg (short)")):
+        S_ = L.get("st") or {}
+        for slot, nm in (("pos", "CE"), ("pos2", "PE")):
             p = L[slot]
             if p:
-                g, pts = pos_pnl(p, ltp)
+                px = p.get("px", p["entry"])
+                g, pts = pos_pnl(p, px)
                 tot += g
-                legs.append({"Leg": nm, "Status": "OPEN", "Qty": p["qty"], "Entry": round(p["entry"], 4),
+                legs.append({"Leg": f"BUY {nm} {S_.get('K', {}).get(nm, 0):g}", "Status": "OPEN", "Qty": p["qty"], "Entry": round(p["entry"], 4),
+                             "Premium now": round(px, 4),
                              "SL": None if p["sl"] is None else round(p["sl"], 4),
                              "Target": None if p["tgt"] is None else round(p["tgt"], 4),
-                             "Dist to SL": None if p["sl"] is None else round(p["side"] * (ltp - p["sl"]), 4),
-                             "Dist to target": None if p["tgt"] is None else round(p["side"] * (p["tgt"] - ltp), 4),
+                             "Dist to SL": None if p["sl"] is None else round(px - p["sl"], 4),
+                             "Dist to target": None if p["tgt"] is None else round(p["tgt"] - px, 4),
                              "Adds": len(p["adds"]), "PnL": round(g, 2), "Points": round(pts, 4),
                              "Return %": round(pts / p["entry"] * 100, 3)})
             else:
-                legs.append({"Leg": nm, "Status": "closed"})
+                legs.append({"Leg": f"{nm} leg", "Status": "closed"})
+        closed = [t for t in L["trades"] if t.get("Strategy") == STRADDLE and t.get("Entry Time (IST)", "") >= fmt_ts(L.get("started"))]
         c[1].metric("Open legs", len(poss))
+        c[2].metric("Closed legs PnL (this run)", f"{sum(t['Net PnL'] for t in closed):,.2f}")
+        c[3].metric("Strike / expiry", (f"{S_['K']['CE']:g} / {S_['K']['PE']:g} · {S_['exp'].date()}" if S_ else "-"))
         c[4].metric("Combined live PnL (open legs)", f"{tot:,.2f}")
         st.dataframe(pd.DataFrame(legs), hide_index=True, **STRETCH)
         downloads(pd.DataFrame(legs), "live_open_legs", "lv_legs")
@@ -3955,11 +4084,12 @@ def live_panel():
     for k, v in L["gap"].items():
         lines.append(f"- **{k}** = `{v:,.4f}` → " + ("needs +" if v < 0 else "needs −") + f"`{abs(v):,.4f}` to cross zero (signal)")
     for p in poss:
-        tag = (("CE " if p["side"] == 1 else "PE ") if is_st else "")
+        tag = (f"{p['leg']} " if p.get("leg") else "")
+        pl_ = p.get("px", ltp) if p.get("leg") else ltp
         if p["sl"] is not None:
-            lines.append(f"- **{tag}Exit:** SL in `{p['side'] * (ltp - p['sl']):,.4f}`")
+            lines.append(f"- **{tag}Exit:** SL in `{p['side'] * (pl_ - p['sl']):,.4f}`")
         if p["tgt"] is not None and not p["tgt_disp"]:
-            lines.append(f"- **{tag}Exit:** target in `{p['side'] * (p['tgt'] - ltp):,.4f}`")
+            lines.append(f"- **{tag}Exit:** target in `{p['side'] * (p['tgt'] - pl_):,.4f}`")
     if poss and cfg and (cfg["sl_mode"] in EXIT_MODES or cfg["tg_mode"] in EXIT_MODES):
         lines.append("- **Exit:** waiting for opposite signal / reverse crossover on candle close")
     if L["sig_age"] and not is_st:
@@ -3971,7 +4101,7 @@ def live_panel():
                    f"≥{REQUEST_DELAY}s between data requests")
     v = L["view"]
     if v:
-        st.plotly_chart(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=pos or L["pos2"], height=520, uirev="live"),
+        st.plotly_chart(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=None if is_st else (pos or L["pos2"]), height=520, uirev="live"),
                         key="live_chart", **STRETCH)
         if v["extras"]:
             for k in ("t1", "t2"):
