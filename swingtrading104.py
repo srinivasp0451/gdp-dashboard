@@ -1993,7 +1993,7 @@ SL_MODES = ["Custom points", "Fixed percentage", "Trailing SL (points)", "Curren
             "Previous candle low/high", "Trailing current candle low/high", "Trailing previous candle low/high",
             "Trailing current swing low/high", "Trailing previous swing low/high", "ATR based SL",
             "Risk reward (SL = points)", "Strategy based exit (opposite signal)", "Reverse EMA crossover",
-            "Step trail (n / l / k)",
+            "Step trail (n / l / k)", "Trailing profit stepwise (₹)",
             "Chandelier exit (ATR trail from extreme)", "Supertrend trailing SL", "Parabolic SAR trailing SL",
             "Breakeven + R-multiple ladder", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)", "ATR SL + time stop"]
 TG_MODES = ["Custom points", "Fixed percentage", "Trailing target (display only)", "Current candle low/high",
@@ -2002,9 +2002,10 @@ TG_MODES = ["Custom points", "Fixed percentage", "Trailing target (display only)
             "Risk reward", "Strategy based exit (opposite signal)", "Reverse EMA crossover",
             "Structure target (next pivot level)", "Fibonacci extension target", "Pivot point target (prev-day R1/S1)",
             "Previous day high/low target", "Adaptive ATR target (ADX scaled)", "Bollinger opposite-band target",
-            "Profit give-back (peak retrace %)", "No target"]
+            "Profit give-back (peak retrace %)", "Trailing profit target stepwise (₹, display only)", "No target"]
+TP_SL, TP_TG = "Trailing profit stepwise (₹)", "Trailing profit target stepwise (₹, display only)"
 EXIT_MODES = ("Strategy based exit (opposite signal)", "Reverse EMA crossover")
-POINT_SL_MODES = {"Custom points", "Trailing SL (points)", "Risk reward (SL = points)"}
+POINT_SL_MODES = {"Custom points", "Trailing SL (points)", "Risk reward (SL = points)", TP_SL}
 POINT_TG_MODES = {"Custom points", "Trailing target (display only)"}
 SL_ATR_MODES = {"ATR based SL", "Breakeven + R-multiple ladder", "ATR SL + time stop", "Supertrend trailing SL",
                 "Parabolic SAR trailing SL", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)",
@@ -2126,6 +2127,8 @@ def init_tgt(cfg, side, entry, sl, X, i):
         return entry * (1 + side * cfg["tg_pct"] / 100), False
     if m == "Trailing target (display only)":
         return entry + side * cfg["tg_pts"], True
+    if m == TP_TG:                      # first profit target = one step (in ₹ on the position quantity); it shifts, never exits
+        return entry + side * cfg["tp_step"] / max(float(cfg["qty"]), 1.0), True
     if m == "ATR based target":
         return ((entry + side * a * cfg["tg_atr_mult"], False) if a else fb)
     if m == "Risk reward":
@@ -2227,6 +2230,37 @@ def _raise(p, cand):
         p["sl"] = float(cand)
 
 
+def profit_trails(p, ext, cfg):
+    """Rupee-profit stepwise trail on one position (profit = side × (price − avg entry) × qty at the BEST price so far).
+    With step S and m = floor(best profit / S):  SL = (m−1)·S  once m ≥ 1,  target = (m+1)·S  (display only - it shifts, never exits).
+    Optional (straddle): once best profit ≥ n, switch to a normal trailing SL (l points behind the best price) and a
+    normal trailing target (k points ahead of the best price, display only)."""
+    s = p["side"]
+    legs = pos_legs(p)
+    q = float(sum(x[1] for x in legs)) or 1.0
+    avg = sum(x[0] * x[1] for x in legs) / q
+    step = float(cfg["tp_step"])
+    if step <= 0:
+        return
+    best = s * (ext - avg) * q
+    use_sl, use_tg = cfg["sl_mode"] == TP_SL, cfg["tg_mode"] == TP_TG
+    if cfg.get("tp_conv") and best >= float(cfg["tp_n"]):
+        p["tp_conv"] = True
+    if p.get("tp_conv"):
+        if use_sl:
+            _raise(p, ext - s * float(cfg["tp_l"]))
+        if use_tg:
+            new = ext + s * float(cfg["tp_k"])
+            if p["tgt"] is None or s * (new - p["tgt"]) > 0:
+                p["tgt"], p["tgt_disp"] = new, True
+        return
+    m = int(max(best, 0.0) // step)
+    if use_sl and m >= 1:
+        _raise(p, avg + s * (m - 1) * step / q)
+    if use_tg:
+        p["tgt"], p["tgt_disp"] = avg + s * (m + 1) * step / q, True
+
+
 def price_trails(p, hi, lo, cfg):
     s = p["side"]
     p["hi"], p["lo"] = max(p["hi"], hi), min(p["lo"], lo)
@@ -2253,6 +2287,8 @@ def price_trails(p, hi, lo, cfg):
                 _raise(p, p["entry"])           # break-even after +1R
     if cfg["tg_mode"] == "Trailing target (display only)":
         p["tgt"] = ext + s * cfg["tg_pts"]
+    if m == TP_SL or cfg["tg_mode"] == TP_TG:
+        profit_trails(p, ext, cfg)
     A = cfg.get("act")
     if A and A["on"]:
         if not p.get("act_px") and s * (ext - p["entry"]) >= A["pts"]:
@@ -3264,6 +3300,21 @@ def render_sidebar():
             c1, c2 = st.columns(2)
             gb_act = w_num("Arm after profit ≥ ATR ×", "sb_gb_act", 1.5, box=c1, min_value=0.1)
             gb_pct = w_num("Exit when profit gives back %", "sb_gb_pct", 40.0, box=c2, min_value=1.0)
+        tp_step, tp_conv, tp_n, tp_l, tp_k = 50.0, False, 250.0, 10.0, 20.0
+        if sl_mode == TP_SL or tg_mode == TP_TG:
+            st.caption("Profit-based trail, measured per position in ₹ (price move × quantity) at the best price reached. With step S: when profit first reaches S the "
+                       "SL moves to ₹0 (break-even) and the target to 2S; at 2S the SL is S and the target 3S, and so on. The target only shifts - exits happen via the SL. "
+                       "The SL points above are the initial stop until the first step is reached. Candle data only sees highs / lows, so the live tab "
+                       "(tick based) is the exact version.")
+            tp_step = w_num("Profit step ₹", "sb_tp_step", 50.0, min_value=0.01, format="%.2f")
+            if strategy == STRADDLE:
+                tp_conv = w_chk("Switch to normal trailing SL / target after a profit of ₹n (straddle)", "sb_tp_conv", False)
+                if tp_conv:
+                    c1, c2, c3 = st.columns(3)
+                    tp_n = w_num("n (profit ₹)", "sb_tp_n", 250.0, box=c1, min_value=0.01, format="%.2f")
+                    tp_l = w_num("Trailing SL l (points)", "sb_tp_l", 10.0, box=c2, min_value=0.0001, format="%.4f")
+                    tp_k = w_num("Trailing target k (points)", "sb_tp_k", 20.0, box=c3, min_value=0.0001, format="%.4f")
+                    st.caption("After the switch: SL trails l points behind the best price, the target trails k points ahead of it (display only).")
         atr_len = 14
         if sl_mode in SL_ATR_MODES or tg_mode in TG_ATR_MODES:
             atr_len = w_num("ATR length", "sb_atr_len", 14, min_value=1)
@@ -3396,6 +3447,7 @@ def render_sidebar():
         sl_time_n=int(sl_time), tg_fib=float(tg_fib), gb_act=float(gb_act), gb_pct=float(gb_pct), scale=SC, act=ACTV,
         xma=xma, xfast=int(xfast), xslow=int(xslow), costs_on=costs_on, brk_flat=float(brk_flat),
         brk_delivery=float(brk_del), opt_prem=float(opt_prem), opt_delta=float(opt_delta),
+        tp_step=float(tp_step), tp_conv=bool(tp_conv), tp_n=float(tp_n), tp_l=float(tp_l), tp_k=float(tp_k),
         dhan_orders=dhan_orders, dhan=D, notif=N)
     if dhan_orders and segment == "Spot / no segment":
         cfg["segment"] = "Stocks intraday"
@@ -3508,9 +3560,13 @@ def build_overlays(X, info):
 
 
 def cfg_summary(cfg):
-    sl = cfg["sl_mode"] + (f" ({cfg['sl_pts']:g} pts)" if cfg["sl_mode"] in ("Custom points", "Trailing SL (points)", "Risk reward (SL = points)") else "")
+    sl = cfg["sl_mode"] + (f" (initial {cfg['sl_pts']:g} pts)" if cfg["sl_mode"] == TP_SL else f" ({cfg['sl_pts']:g} pts)" if cfg["sl_mode"] in ("Custom points", "Trailing SL (points)", "Risk reward (SL = points)") else "")
     tg = cfg["tg_mode"] + (f" ({cfg['tg_pts']:g} pts)" if cfg["tg_mode"] == "Custom points" else
                            f" (1:{cfg['tg_rr']:g})" if cfg["tg_mode"] == "Risk reward" else "")
+    if TP_SL in (cfg["sl_mode"], cfg["tg_mode"]):
+        tpx = f" (step ₹{cfg['tp_step']:g}" + (f", switch at ₹{cfg['tp_n']:g} → trail SL {cfg['tp_l']:g} / target {cfg['tp_k']:g} pts" if cfg.get("tp_conv") else "") + ")"
+        sl += tpx if cfg["sl_mode"] == TP_SL else ""
+        tg += tpx if cfg["tg_mode"] == TP_TG else ""
     on = [k.upper() for k, v in cfg["flt"].items() if k not in ("ma", "xtype") and v.get("on")]
     on += [k for k, v in cfg["flt"]["ma"].items() if v]
     return {"Ticker": cfg["sym"], "Timeframe / Period": f"{cfg['tf']} / {cfg['period']}", "Source": cfg["source"],
