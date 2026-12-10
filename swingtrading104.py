@@ -329,15 +329,42 @@ def fetch_one(sym, tf, source, creds, span_days):
     return df, msg
 
 
+def _period_keys(idx, tf):
+    """Calendar-period key of every bar (exchange-local wall date): day, Monday of the week, or first day of the month."""
+    x = idx.tz_localize(None) if getattr(idx, "tz", None) is not None else idx
+    if tf == "1wk":
+        y = (x + pd.Timedelta(days=1)).normalize()
+        return pd.DatetimeIndex(y - pd.to_timedelta(y.weekday, unit="D"))
+    if tf == "1mon":
+        return pd.DatetimeIndex(x.to_period("M").to_timestamp())
+    return pd.DatetimeIndex(x.normalize())
+
+
 def make_ratio(d1, d2, tf, op="/"):
     """Ratio OHLC aligned on ticker-1 timestamps; rows where ticker-2 is stale are dropped (non-overlapping hours)."""
-    tol = pd.Timedelta(minutes=max(10, 2 * TF_MIN[tf])) if TF_MIN[tf] < 1440 else pd.Timedelta(days=5)
-    u = d1.index.union(d2.index)
-    src = pd.Series(d2.index, index=d2.index).reindex(u).ffill().reindex(d1.index)
-    d2f = d2.reindex(u).ffill().reindex(d1.index)
-    age = pd.Series(d1.index, index=d1.index) - src
-    ok = (age <= tol) & src.notna() & d2f["close"].notna()
-    d1k, d2k = d1[ok.values], d2f[ok.values]
+    if TF_MIN[tf] >= 1440:
+        # Daily / weekly / monthly bars are matched by CALENDAR PERIOD (as TradingView does), not by timestamp: each exchange stamps its bars
+        # at its own local midnight, so the raw timestamps of NSE and FX / US / crypto series never coincide. A missing bar on one side
+        # (holiday) is filled with that series' previous bar.
+        k1, k2 = _period_keys(d1.index, tf), _period_keys(d2.index, tf)
+        d2p = d2.copy()
+        d2p.index = k2
+        d2p = d2p[~d2p.index.duplicated(keep="last")].sort_index()
+        u = k1.union(d2p.index)
+        srck = pd.Series(d2p.index, index=d2p.index).reindex(u).ffill().reindex(k1)
+        d2f = d2p.reindex(u).ffill().reindex(k1)
+        age = pd.Series(k1, index=k1) - srck
+        tol = {"1wk": pd.Timedelta(days=21), "1mon": pd.Timedelta(days=100)}.get(tf, pd.Timedelta(days=10))
+        ok = ((age <= tol) & srck.notna() & d2f["close"].notna()).to_numpy()
+        d2f.index = d1.index
+    else:
+        tol = pd.Timedelta(minutes=max(10, 2 * TF_MIN[tf]))
+        u = d1.index.union(d2.index)
+        src = pd.Series(d2.index, index=d2.index).reindex(u).ffill().reindex(d1.index)
+        d2f = d2.reindex(u).ffill().reindex(d1.index)
+        age = pd.Series(d1.index, index=d1.index) - src
+        ok = ((age <= tol) & src.notna() & d2f["close"].notna()).to_numpy()
+    d1k, d2k = d1[ok], d2f[ok]
     r = pd.DataFrame(index=d1k.index)
     for col in ["open", "high", "low", "close"]:
         r[col] = d1k[col] / d2k[col] if op == "/" else d1k[col] - d2k[col]
@@ -3982,8 +4009,8 @@ def apply_opt(idx):
     for k, v in snap.items():
         st.session_state[k] = v
     sp = r.get("_sp") or {}
-    extra = {"sb_sl_mode": "Custom points", "sb_sl_pts": float(r["SL pts"]), "sb_tg_mode": "Custom points",
-             "sb_tg_pts": float(r["Target pts"])}
+    extra = dict(r.get("_ov") or {"sb_sl_mode": "Custom points", "sb_sl_pts": float(r["SL pts"]), "sb_tg_mode": "Custom points",
+                                    "sb_tg_pts": float(r["Target pts"])})
     if "hy" in sp:
         h = sp["hy"]
         extra.update(sb_strategy="Hybrid", sb_hy_sel=list(h["sel"]), sb_hy_mode=h["mode"], sb_hy_win=int(h["win"]), sb_hy_n=int(h["n"]))
@@ -3995,7 +4022,66 @@ def apply_opt(idx):
         for pk, pv in sp.get("p", {}).items():
             extra[f"sp_{slug(r['Strategy'])}_{pk}"] = pv
     apply_to_sidebar(r["Symbol"], r["TF"], r["Period"], extra=extra,
-                     msg=f"Applied rank {r['Rank']}: {r['Symbol']} · {r['TF']}/{r['Period']} · {r['Strategy']} · SL {r['SL pts']} / Target {r['Target pts']}")
+                     msg=f"Applied rank {r['Rank']}: {r['Symbol']} · {r['TF']}/{r['Period']} · {r['Strategy']} · SL {r['SL type']} {r['SL param']} / Target {r['Target type']} {r['Target param']}")
+
+
+# SL / target families searched by the optimiser: mode -> None (no parameter) or (cfg key, sidebar widget key, grid | f(atr) -> grid).
+# "Trailing SL (points)", "Step trail" and "Trailing target (display only)" are deliberately absent: tick-style trailing in points is not
+# reproducible on candle data (it is optimistic / misleading); candle- and swing-based trails are.
+OPT_SL = {
+    "Custom points": ("sl_pts", "sb_sl_pts", lambda a: [a * m for m in (0.5, 1, 1.5, 2, 3, 4)]),
+    "Fixed percentage": ("sl_pct", "sb_sl_pct", [0.25, 0.5, 0.75, 1.0, 1.5, 2.0]),
+    "ATR based SL": ("sl_atr_mult", "sb_sl_atr", [1.0, 1.5, 2.0, 2.5, 3.0]),
+    "Current candle low/high": None, "Previous candle low/high": None,
+    "Trailing current candle low/high": None, "Trailing previous candle low/high": None,
+    "Trailing current swing low/high": None, "Trailing previous swing low/high": None,
+    "Strategy based exit (opposite signal)": None, "Reverse EMA crossover": None,
+    "Chandelier exit (ATR trail from extreme)": ("sl_ch_mult", "sb_sl_ch", [2.0, 3.0, 4.0]),
+    "Supertrend trailing SL": ("sl_st_factor", "sb_sl_stf", [2.0, 3.0, 4.0]),
+    "Parabolic SAR trailing SL": ("sl_psar_af", "sb_sl_paf", [0.01, 0.02, 0.03]),
+    "Breakeven + R-multiple ladder": ("sl_atr_mult", "sb_sl_atr", [1.0, 1.5, 2.0]),
+    "EMA trailing SL": ("sl_ema_len", "sb_sl_ema", [9, 21, 50]),
+    "Structure SL (pivot ± ATR buffer)": ("sl_buf", "sb_sl_buf", [0.25, 0.5, 1.0]),
+    "ATR SL + time stop": ("sl_atr_mult", "sb_sl_atr", [1.5, 2.0, 3.0]),
+}
+OPT_TG = {
+    "Custom points": ("tg_pts", "sb_tg_pts", lambda a: [a * m for m in (1, 2, 3, 4, 6)]),
+    "Fixed percentage": ("tg_pct", "sb_tg_pct", [0.5, 1.0, 1.5, 2.0, 3.0, 5.0]),
+    "ATR based target": ("tg_atr_mult", "sb_tg_atr", [1.5, 2.0, 3.0, 4.0]),
+    "Risk reward": ("tg_rr", "sb_tg_rr", [1.0, 1.5, 2.0, 3.0]),
+    "Current candle low/high": None, "Previous candle low/high": None,
+    "Trailing current candle low/high": None, "Trailing previous candle low/high": None,
+    "Trailing current swing low/high": None, "Trailing previous swing low/high": None,
+    "Strategy based exit (opposite signal)": None, "Reverse EMA crossover": None,
+    "Structure target (next pivot level)": None, "Fibonacci extension target": ("tg_fib", "sb_tg_fib", [1.0, 1.272, 1.618]),
+    "Pivot point target (prev-day R1/S1)": None, "Previous day high/low target": None,
+    "Adaptive ATR target (ADX scaled)": None, "Bollinger opposite-band target": None,
+    "Profit give-back (peak retrace %)": ("gb_pct", "sb_gb_pct", [25.0, 40.0, 60.0]), "No target": None,
+}
+
+
+def opt_grid(table, mode, atr):
+    spec = table[mode]
+    if spec is None:
+        return [({}, {}, "")]
+    ck, wk, vals = spec
+    vals = vals(atr) if callable(vals) else vals
+    out, seen = [], set()
+    for v in vals:
+        v = sig4(v)
+        if v in seen or v <= 0:
+            continue
+        seen.add(v)
+        v = int(v) if ck == "sl_ema_len" else float(v)
+        out.append(({ck: v}, {wk: v}, f"{v:g}"))
+    return out
+
+
+def opt_sample(items, cap):
+    if len(items) <= cap:
+        return items
+    ix = np.unique(np.linspace(0, len(items) - 1, int(cap)).round().astype(int))
+    return [items[i] for i in ix]
 
 
 def tab_optimize(cfg):
@@ -4027,6 +4113,14 @@ def tab_optimize(cfg):
         m1, m2 = st.columns(2)
         man_sl = m1.text_input("Manual SL points (comma separated)", "10,20,30", key="op_msl")
         man_tg = m2.text_input("Manual target points (comma separated)", "20,40,60", key="op_mtg")
+    st.markdown("**SL / target types to search**")
+    st.caption("Points are only one option: also search percentage, ATR, candle / swing based trails, strategy exits, pivots, Fibonacci, Bollinger and more. "
+               "Every type gets its own small parameter grid. 'Custom points' × 'Custom points' uses the search methods above. Tick-style trailing (points) is "
+               "left out on purpose - candle data cannot replay it faithfully; the candle / swing trails are exact on candles.")
+    x1, x2, x3 = st.columns([2, 2, 1])
+    sl_sel = x1.multiselect("SL types", list(OPT_SL), default=["Custom points"], key="op_sl_types")
+    tg_sel = x2.multiselect("Target types", list(OPT_TG), default=["Custom points"], key="op_tg_types")
+    pair_cap = x3.number_input("Max combos per SL × target pair", min_value=1, value=36, step=4, key="op_pair_cap")
     c1, c2, c3, c4 = st.columns(4)
     obj = c1.selectbox("Optimize by", OBJECTIVES, key="op_obj")
     rr_t = c2.number_input("RR (1:x)", min_value=0.01, value=2.0, step=0.5, key="op_rr")
@@ -4035,10 +4129,15 @@ def tab_optimize(cfg):
     min_comb = c4.number_input("Min combinations per series & strategy", min_value=1, value=150, step=10, key="op_mincomb")
     top_n = c4.number_input("Rows to show", min_value=1, value=50, step=10, key="op_top")
     pairs = [(t, p) for t in tfs for p in pers if p in TF_PERIODS[t]]
+    rr_only_ui = obj.startswith("Risk")
+    pts_pair = "Custom points" in sl_sel and ("Custom points" in tg_sel or rr_only_ui)
+    gen_pairs = [(a_, b_) for a_ in sl_sel for b_ in (["Risk reward"] if rr_only_ui else tg_sel)
+                 if not (a_ == "Custom points" and (b_ == "Custom points" or rr_only_ui))]
     runs = len(syms) * len(pairs) * len(strats)
     st.caption(f"{len(syms)} tickers × {len(pairs)} timeframe/period pairs × {len(strats)} strategies = {runs} optimisation runs · "
-               f"≥{REQUEST_DELAY}s between data requests (each series is fetched once and reused for every strategy)")
-    if st.button("🚀 Run optimization", type="primary", key="op_run", disabled=not (syms and pairs and methods and strats)):
+               f"≥{REQUEST_DELAY}s between data requests (each series is fetched once and reused for every strategy) · "
+               f"{len(gen_pairs)} extra SL × target type pair(s)" + (" + the points search" if pts_pair and methods else ""))
+    if st.button("🚀 Run optimization", type="primary", key="op_run", disabled=not (syms and pairs and strats and ((methods and pts_pair) or gen_pairs))):
         rows, skipped = [], []
         prog = st.progress(0.0, text="Starting…")
         total, done = max(runs, 1), 0
@@ -4087,7 +4186,8 @@ def tab_optimize(cfg):
                         sc = obj_score(m, obj)
                         local.append((sc, key, m))
                         return sc
-                    if "Auto grid" in methods:
+                    eff = methods if pts_pair else []
+                    if "Auto grid" in eff:
                         n_sl = max(6, math.ceil(math.sqrt(min_comb * 1.5)))
                         if rr_only:
                             n_sl = int(min_comb)
@@ -4095,7 +4195,7 @@ def tab_optimize(cfg):
                         for mlt in np.linspace(0.2 if rr_only else 0.3, 6.0 if rr_only else 3.5, n_sl):
                             for rr in rrs:
                                 ev(mlt * atr, mlt * atr * rr)
-                    if "Greedy search" in methods:
+                    if "Greedy search" in eff:
                         best = (sig4(atr), sig4(atr * (rr_t if rr_only else 2)))
                         bs = ev(*best)
                         for _ in range(4):
@@ -4111,25 +4211,43 @@ def tab_optimize(cfg):
                                         best, bs, improved = (sig4(cand[0]), sig4(cand[1])), s_, True
                             if not improved:
                                 break
-                    if "Manual lists" in methods:
+                    if "Manual lists" in eff:
                         try:
                             for s_ in [float(x) for x in man_sl.split(",") if x.strip()]:
                                 for t_ in ([s_ * rr_t] if rr_only else [float(x) for x in man_tg.split(",") if x.strip()]):
                                     ev(s_, t_)
                         except ValueError:
                             pass
+                    gen = []
+                    for sm, tm in gen_pairs:
+                        gs = opt_grid(OPT_SL, sm, atr)
+                        gt = [({"tg_rr": float(rr_t)}, {"sb_tg_rr": float(rr_t)}, f"{rr_t:g}")] if rr_only else opt_grid(OPT_TG, tm, atr)
+                        combos = opt_sample([(a_, b_) for a_ in gs for b_ in gt], int(pair_cap))
+                        for (cs, ws, ds), (ct, wt, dt) in combos:
+                            c2_ = {**cc, "sl_mode": sm, "tg_mode": tm, **cs, **ct}
+                            try:
+                                m = compute_metrics(pd.DataFrame(simulate(X, sig, start, c2_, px)))
+                            except Exception:
+                                continue
+                            gen.append((obj_score(m, obj), m, sm, ds, tm, dt, {"sb_sl_mode": sm, "sb_tg_mode": tm, **ws, **wt}))
                     nz = np.flatnonzero(sig[-3:])
                     now_sig = "—"
                     if len(nz):
                         j = len(sig) - 3 + nz[-1]
                         now_sig = f"{reco(int(sig[j]), cc['segment'])} ({len(sig) - 1 - j} bars ago)"
+                    def mk(sc, m, slt, slp, tgt, tgp, pts, ov):
+                        return {"Symbol": sym, "TF": tf, "Period": per, "Strategy": label, "Params": ptxt,
+                                "SL type": slt, "SL param": slp, "Target type": tgt, "Target param": tgp,
+                                "SL pts": pts[0], "Target pts": pts[1], "Trades": m["Total trades"], "Accuracy %": m["Accuracy %"],
+                                "Net points": m["Net points"], "Net PnL": m["PnL after charges"],
+                                "Profit factor": m["Profit factor"], "RR": m["Risk reward"], "Sharpe": m["Sharpe ratio"],
+                                "Expectancy": m["Expectancy"], "Max DD": m["Max drawdown"], "Score": sc,
+                                "Signal now": now_sig, "_sp": spj, "_ov": ov}
                     for sc, (sl, tg), m in local:
-                        rows.append({"Symbol": sym, "TF": tf, "Period": per, "Strategy": label, "Params": ptxt,
-                                     "SL pts": sl, "Target pts": tg, "Trades": m["Total trades"], "Accuracy %": m["Accuracy %"],
-                                     "Net points": m["Net points"], "Net PnL": m["PnL after charges"],
-                                     "Profit factor": m["Profit factor"], "RR": m["Risk reward"], "Sharpe": m["Sharpe ratio"],
-                                     "Expectancy": m["Expectancy"], "Max DD": m["Max drawdown"], "Score": sc,
-                                     "Signal now": now_sig, "_sp": spj})
+                        rows.append(mk(sc, m, "Custom points", f"{sl:g}", "Custom points", f"{tg:g}", (sl, tg),
+                                       {"sb_sl_mode": "Custom points", "sb_sl_pts": float(sl), "sb_tg_mode": "Custom points", "sb_tg_pts": float(tg)}))
+                    for sc, m, sm, ds, tm, dt, ov in gen:
+                        rows.append(mk(sc, m, sm, ds, tm, dt, (float(ds) if sm == "Custom points" else None, float(dt) if tm == "Custom points" else None), ov))
         prog.empty()
         df = pd.DataFrame(rows)
         note = ""
@@ -4159,11 +4277,11 @@ def tab_optimize(cfg):
         st.info("No results.")
         return
     df = pd.DataFrame(rows)
-    show = df.drop(columns=["Score", "_sp"])
+    show = df.drop(columns=["Score", "_sp", "_ov"], errors="ignore")
     st.caption(f"{tested} combinations tested · ranked by **{obj}** · {df['Strategy'].nunique()} strateg{'y' if df['Strategy'].nunique() == 1 else 'ies'} in the table")
     st.dataframe(show, hide_index=True, **STRETCH)
     downloads(show, "optimization", "opt")
-    labels = {int(r["Rank"]): f"#{int(r['Rank'])}  {r['Symbol']}  {r['TF']}/{r['Period']}  {r['Strategy']}  SL {r['SL pts']} / T {r['Target pts']}"
+    labels = {int(r["Rank"]): f"#{int(r['Rank'])}  {r['Symbol']}  {r['TF']}/{r['Period']}  {r['Strategy']}  SL {r['SL type']} {r['SL param']} / T {r['Target type']} {r['Target param']}"
               for r in rows}
     a1, a2 = st.columns([3, 1])
     pick = a1.selectbox("Apply result to sidebar (ticker, timeframe, period, strategy + parameters, SL, target, filters)",
@@ -4699,14 +4817,22 @@ def ca_bins_ui(sym, it, items, tf_):
     tb, cur = ca_bins(ser, sym, edges, int(fw))
     show = tb.drop(columns="_cur")
     meas = st.multiselect("Measures", ["Cum %", "Avg bar %", "Win %", f"Next {int(fw)} bars %"], default=["Cum %", f"Next {int(fw)} bars %"], key=f"ca_bins_ms_{s}")
-    cols = ["Bin", "Bars", "Time %"] + [c_ for c_ in show.columns if any(c_.endswith(f"| {m_}") for m_ in meas)]
-    md = ["| " + " | ".join(cols) + " |", "|" + "|".join(["---"] * len(cols)) + "|"]
-    for i, row in show.reset_index(drop=True).iterrows():
-        cells = ["" if pd.isna(row[c_]) else (f"{row[c_]:,.3f}" if isinstance(row[c_], float) else str(row[c_])) for c_ in cols]
-        if i == cur:
-            cells = [f"**{x} ◀ now**" if j == 0 else f"**{x}**" for j, x in enumerate(cells)]
-        md.append("| " + " | ".join(cells) + " |")
-    st.markdown("\n".join(md))
+    show = show.reset_index(drop=True)
+    cols = [("", "Bin"), ("", "Bars"), ("", "Time %")]
+    data = {("", "Bin"): show["Bin"].map(lambda v: ("▶ " if False else "") + v), ("", "Bars"): show["Bars"], ("", "Time %"): show["Time %"]}
+    for nm in ser:
+        for m_ in meas:
+            c_ = f"{nm} | {m_}"
+            if c_ in show.columns:
+                data[(nm, m_)] = show[c_]
+                cols.append((nm, m_))
+    tb2 = pd.DataFrame(data)[cols]
+    tb2.columns = pd.MultiIndex.from_tuples(cols)
+    tb2.loc[cur, ("", "Bin")] = f"{tb2.loc[cur, ('', 'Bin')]}  ◀ now"
+    hl = lambda r_: ["font-weight:700;background-color:rgba(255,212,0,0.20)" if r_.name == cur else "" for _ in r_]   # noqa: E731
+    fmt = {c_: "{:,.2f}" for c_ in cols if c_[1] in ("Time %", "Win %") or c_[1].startswith(("Cum", "Avg", "Next"))}
+    fmt.update({c_: "{:,.4f}" for c_ in cols if c_[1].startswith("Avg")})
+    st.dataframe(tb2.style.apply(hl, axis=1).format(fmt, na_rep="-"), hide_index=True, **STRETCH)
     st.caption(f"Current {kind.lower()}: {float(r.iloc[-1]):,.4f} → bin {show.loc[cur, 'Bin']}. Data: {tf_}, {len(r)} candles.")
     downloads(show, f"bins_{s}_{tf_}", f"ca_bins_dl_{s}")
 
