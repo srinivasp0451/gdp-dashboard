@@ -106,6 +106,7 @@ INDEX_YF = {"^NSEI": "NIFTY", "^NSEBANK": "BANKNIFTY", "^BSESN": "SENSEX", "NIFT
 DHAN_INDEX = {"NIFTY": ("13", "IDX_I"), "BANKNIFTY": ("25", "IDX_I"),
               "SENSEX": ("51", "IDX_I"), "FINNIFTY": ("27", "IDX_I")}
 DEFAULT_LOT = {"NIFTY": 65, "SENSEX": 20, "BANKNIFTY": 30, "FINNIFTY": 60}   # editable in the UI
+DEFAULT_DHAN_CLIENT_ID = "1104779876"      # pre-filled in the sidebar (the access token is never stored - enter it each session)
 STRIKE_STEP = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100, "FINNIFTY": 50}
 
 SEGMENTS = ["Auto", "Stocks intraday", "Stocks delivery", "Index options", "Stocks options",
@@ -1793,7 +1794,8 @@ IMMEDIATE = {
                           ("dn_pct", "Down %", 1.0), ("dn_act", "On down move", ["Sell", "Buy", "None"])],
     STRADDLE: [("kind", "Mode", ["Straddle (ATM CE + ATM PE)", "Strangle (OTM CE + OTM PE)"]),
                ("otm", "Strangle: strikes OTM on each side", 2), ("repeat", "Re-enter after both legs exit", False),
-               ("cycle", "Expiry used for the premium model", ["Weekly", "Monthly"]),
+               ("cycle", "Expiry cycle", ["Weekly", "Monthly"]),
+               ("exp_next", "Use the NEXT expiry instead of the current one", False),
                ("iv", "IV % for the premium model (0 = auto, from realised volatility)", 0.0),
                ("rate", "Risk-free rate % (premium model)", 6.5)],
 }
@@ -2176,6 +2178,8 @@ def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
         sl, ok = float(ss[i_sig]), True
     if not ok:
         return None
+    if cfg.get("prem_native") and sl is not None and sl <= 0.05 and side == 1:     # option premium can't go below zero: SL wider than the premium
+        sl = 0.05
     tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig)
     if own:
         tg, disp = entry + side * float(X.strat_rr or 2.0) * abs(entry - sl), False
@@ -2510,14 +2514,40 @@ def st_strikes(sym, spot, P):
 
 
 def st_expiry_dt(sym, ts, P):
-    e = expiry_on_or_after(pd.Timestamp(ts).tz_convert(IST).date() if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts).date(), sym, P["cycle"])
+    """Current expiry = the first expiry on or after the entry day (today counts until 15:30 on expiry day), or the next one."""
+    t = pd.Timestamp(ts)
+    d = t.tz_convert(IST).date() if t.tzinfo else t.date()
+    e = expiry_on_or_after(d, sym, P["cycle"])
+    if t.tzinfo is not None and e == d and t.tz_convert(IST).strftime("%H:%M") >= "15:30":
+        e = expiry_on_or_after(d + timedelta(days=1), sym, P["cycle"])
+    if P.get("exp_next"):
+        e = expiry_on_or_after(e + timedelta(days=1), sym, P["cycle"])
     return pd.Timestamp(e).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30)
 
 
-def st_iv(X, P, upto):
-    """IV used by the premium model: the user's value, else annualised realised volatility of the last ≤400 bars (clamped 8-80 %)."""
+@st.cache_data(ttl=3600, show_spinner=False)
+def vix_history():
+    df, _m = _yf_history("^INDIAVIX", "1d", period="5y")
+    if df is None or "Close" not in df:
+        return None
+    c = df["Close"].dropna()
+    c.index = pd.DatetimeIndex([pd.Timestamp(x).tz_localize(None).normalize() if pd.Timestamp(x).tzinfo is None else pd.Timestamp(x).tz_convert(IST).tz_localize(None).normalize() for x in c.index])
+    return c[~c.index.duplicated(keep="last")]
+
+
+def st_iv(X, P, upto, sym=None, ts=None):
+    """IV used by the premium model: your value; else India VIX (previous session's close) for Indian indices; else annualised
+    realised volatility of the last ≤400 bars (clamped 8-80 %)."""
     if float(P["iv"]) > 0:
         return float(P["iv"]) / 100.0
+    if sym and index_name(sym) and is_indian(sym):
+        try:
+            v = vix_history()
+            day = (pd.Timestamp(ts).tz_convert(IST).tz_localize(None) if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts)).normalize()
+            if v is not None and (v.index < day).any():
+                return float(np.clip(v[v.index < day].iloc[-1] / 100.0, 0.05, 1.0))
+        except Exception:
+            pass
     c = X.c[max(0, upto - 400): upto + 1]
     if len(c) < 12:
         return 0.2
@@ -2559,7 +2589,7 @@ def straddle_backtest(X, cfg, start):
         eb = j + 1
         kc, kp = st_strikes(cfg["sym"], X.o[eb], P)
         exp_dt = st_expiry_dt(cfg["sym"], X.t[eb], P)
-        iv = st_iv(X, P, j)
+        iv = st_iv(X, P, j, cfg["sym"], X.t[eb])
         end = int(min(n, max(X.t.searchsorted(exp_dt, side="right"), eb + 2)))
         s0 = max(j - 250, 0)
         kxs, got = [], 0
@@ -3454,7 +3484,7 @@ def render_sidebar():
         D = {"qty": qty, "ce_mode": "ATM", "pe_mode": "ATM", "ce_strike": 0.0, "pe_strike": 0.0,
              "entry_type": "MARKET", "exit_type": "MARKET", "product": "INTRADAY", "limit_offset": 0.0}
         if use_dhan or dhan_orders:
-            creds["client_id"] = w_txt("Dhan client id", "sb_dh_cid", "").strip()
+            creds["client_id"] = w_txt("Dhan client id", "sb_dh_cid", DEFAULT_DHAN_CLIENT_ID).strip()
             creds["token"] = w_txt("Dhan access token", "sb_dh_tok", "", type="password").strip()
         if dhan_orders:
             st.warning("Real orders will be sent when live trading enters/exits.")
@@ -3712,7 +3742,7 @@ def tab_backtest(cfg):
         if not c["scale"]["on"]:
             show_cols = [x for x in show_cols if x not in ("Qty", "Adds")]
         show_cols = [x for x in show_cols if x in r["tr"].columns]
-        st.dataframe(r["tr"][show_cols], hide_index=True, **STRETCH)
+        st.dataframe(style_pnl(r["tr"][show_cols], ["Points", "Return %", "Net Return %", "PnL", "Net PnL"]), hide_index=True, **STRETCH)
         downloads(r["tr"], f"backtest_{slug(c['sym'])}_{c['tf']}", "bt")
         returns_section(r["tr"], "bt", "📈 Returns")
     else:
@@ -3828,19 +3858,77 @@ def st_prem_now(L, leg, spot, now):
     return float(c if leg == "CE" else p)
 
 
+def st_chain_price(L, leg):
+    s_ = L.get("st") or {}
+    ch = s_.get("chain")
+    if ch is None or not len(ch):
+        return None
+    r = ch[(ch["strike"] == s_["K"][leg]) & (ch["side"] == leg)]
+    return float(r["ltp"].iloc[0]) if len(r) and float(r["ltp"].iloc[0]) > 0 else None
+
+
+def st_refresh_chain(L, cfg):
+    """Real option prices from the Dhan option chain (≥3 s apart) - used for paper AND live trading whenever Dhan credentials are present."""
+    s_ = L.get("st") or {}
+    dh = s_.get("dh")
+    now = pd.Timestamp.now(tz=IST)
+    if not dh or (s_.get("chain_ts") is not None and (now - s_["chain_ts"]).total_seconds() < 3.0):
+        return
+    spot, df, err = zh_chain(cfg["creds"], dh[0], dh[1], dh[2])
+    s_["chain_ts"] = now
+    if df is not None:
+        s_["chain"], s_["msg"] = df, ""
+    else:
+        s_["msg"] = f"option chain unavailable ({err}) - using the model premium"
+
+
 def st_px(L, cfg, pos, spot, now):
-    """Price of a straddle leg: the real option LTP when Dhan orders are on and it can be read, else the model premium."""
+    """Price of a straddle leg: real option LTP (Dhan order LTP, else Dhan chain), else the Black-Scholes model premium."""
     if cfg["dhan_orders"] and pos.get("order"):
         v = dhan_ltp(cfg["creds"], pos["order"]["seg"], pos["order"]["secid"])
         if v:
+            pos["src"] = "Dhan LTP"
             return float(v)
+    v = st_chain_price(L, pos["leg"])
+    if v:
+        pos["src"] = "Dhan chain"
+        return v
+    pos["src"] = "model"
     return st_prem_now(L, pos["leg"], spot, now)
 
 
 def st_open(L, cfg, X, spot, now):
     P = cfg["sp"][STRADDLE]
     kc, kp = st_strikes(cfg["sym"], spot, P)
-    L["st"] = {"K": {"CE": kc, "PE": kp}, "exp": st_expiry_dt(cfg["sym"], now, P), "iv": st_iv(X, P, X.n - 1), "r": P["rate"] / 100.0}
+    exp_dt = st_expiry_dt(cfg["sym"], now, P)
+    iv = st_iv(X, P, X.n - 1, cfg["sym"], now)
+    s_ = {"K": {"CE": kc, "PE": kp}, "exp": exp_dt, "iv": iv, "r": P["rate"] / 100.0, "src": "model (Black-Scholes)", "chain": None, "msg": ""}
+    c_ = cfg["creds"]
+    if c_.get("client_id") and c_.get("token"):
+        res = dhan_resolve_underlying(cfg["sym"])
+        if res:
+            sid, seg, _ = res
+            exps, err = zh_expiries(c_, sid, seg)
+            today = now.strftime("%Y-%m-%d")
+            fut = sorted(e for e in exps if str(e) >= today)
+            if fut:
+                pick = str(fut[1] if (P.get("exp_next") and len(fut) > 1) else fut[0])
+                sp_, ch, err2 = zh_chain(c_, sid, seg, pick)
+                if ch is not None and len(ch):
+                    stk = sorted(ch["strike"].unique())
+                    ia = int(np.argmin([abs(k - spot) for k in stk]))
+                    k_ = int(P["otm"]) if str(P["kind"]).startswith("Strangle") else 0
+                    kc, kp = stk[min(ia + k_, len(stk) - 1)], stk[max(ia - k_, 0)]
+                    ivs = [float(ch[(ch["strike"] == kc) & (ch["side"] == "CE")]["iv"].iloc[0]), float(ch[(ch["strike"] == kp) & (ch["side"] == "PE")]["iv"].iloc[0])]
+                    ivs = [v for v in ivs if v > 0]
+                    s_.update(K={"CE": kc, "PE": kp}, exp=pd.Timestamp(pick).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30),
+                              iv=(float(np.mean(ivs)) / 100.0 if ivs else iv), dh=(sid, seg, pick), chain=ch, chain_ts=now,
+                              src=f"Dhan option chain (expiry {pick})")
+                else:
+                    s_["msg"] = f"option chain unavailable ({err2}) - using the model premium"
+            else:
+                s_["msg"] = f"no Dhan expiry found ({err or 'empty list'}) - using the model premium"
+    L["st"] = s_
 
 
 def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos", leg=None):
@@ -3850,7 +3938,7 @@ def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos", leg=None):
     if leg:                                            # straddle leg: LONG premium of the CE / PE
         s_ = L["st"]
         Xe = st_leg_ctx(X, cfg, leg, s_["K"][leg], s_["exp"], s_["iv"])
-        side_px, side = st_prem_now(L, leg, spot, now), 1
+        side_px, side = (st_chain_price(L, leg) or st_prem_now(L, leg, spot, now)), 1
     pos = open_pos(cfg, side, side_px, Xe, max(i_sig, 0), now, qty=qty)
     if pos is not None and leg:
         pos.update(leg=leg, oside=1 if leg == "CE" else -1, px=side_px)
@@ -3950,6 +4038,8 @@ def live_tick(L):
         if i >= 0:
             L["last_sig_ts"] = X.t[i]       # ignore signals that already fired before Start
     now_ = pd.Timestamp.now(tz=IST)
+    if L.get("st") and live_positions(L):
+        st_refresh_chain(L, cfg)
     for slot in ("pos", "pos2"):
         pos = L[slot]
         if not pos:
@@ -3999,6 +4089,20 @@ def _nz(v):
     return f"{v:,.4f}".rstrip("0").rstrip(".")
 
 
+def pnl_md(label, v, cur="₹"):
+    """Big coloured P&L read-out (green profit / red loss)."""
+    col = "green" if v > 0 else "red" if v < 0 else "gray"
+    return f"{label}  \n### :{col}[{cur}{v:,.2f}]"
+
+
+def style_pnl(df, cols):
+    """Green / red text for profit / loss columns (display only - downloads keep the raw numbers)."""
+    cols = [c for c in cols if c in df.columns]
+    fn = lambda v: ("color:#26a69a;font-weight:700" if v > 0 else "color:#ef5350;font-weight:700" if v < 0 else "") if isinstance(v, (int, float, np.number)) and v == v else ""   # noqa: E731
+    sty = df.style
+    return (sty.map if hasattr(sty, "map") else sty.applymap)(fn, subset=cols) if cols else sty
+
+
 def live_panel():
     """Fragment body - only this block re-runs every few seconds."""
     L = live_state()
@@ -4038,7 +4142,7 @@ def live_panel():
                 g, pts = pos_pnl(p, px)
                 tot += g
                 legs.append({"Leg": f"BUY {nm} {S_.get('K', {}).get(nm, 0):g}", "Status": "OPEN", "Qty": p["qty"], "Entry": round(p["entry"], 4),
-                             "Premium now": round(px, 4),
+                             "Premium now": round(px, 4), "Source": p.get("src", "model"),
                              "SL": None if p["sl"] is None else round(p["sl"], 4),
                              "Target": None if p["tgt"] is None else round(p["tgt"], 4),
                              "Dist to SL": None if p["sl"] is None else round(px - p["sl"], 4),
@@ -4049,18 +4153,22 @@ def live_panel():
                 legs.append({"Leg": f"{nm} leg", "Status": "closed"})
         closed = [t for t in L["trades"] if t.get("Strategy") == STRADDLE and t.get("Entry Time (IST)", "") >= fmt_ts(L.get("started"))]
         c[1].metric("Open legs", len(poss))
-        c[2].metric("Closed legs PnL (this run)", f"{sum(t['Net PnL'] for t in closed):,.2f}")
-        c[3].metric("Strike / expiry", (f"{S_['K']['CE']:g} / {S_['K']['PE']:g} · {S_['exp'].date()}" if S_ else "-"))
-        c[4].metric("Combined live PnL (open legs)", f"{tot:,.2f}")
-        st.dataframe(pd.DataFrame(legs), hide_index=True, **STRETCH)
-        downloads(pd.DataFrame(legs), "live_open_legs", "lv_legs")
+        c[2].markdown(pnl_md("Closed legs PnL (this run)", float(sum(t["Net PnL"] for t in closed))))
+        c[3].metric("Strikes (CE / PE)", (f"{S_['K']['CE']:g} / {S_['K']['PE']:g}" if S_ else "-"))
+        c[4].markdown(pnl_md("Combined live PnL (open legs)", float(tot)))
+        if S_:
+            st.markdown(f"**Expiry: {S_['exp'].strftime('%a %d %b %Y')}** (15:30 IST) · IV {S_['iv'] * 100:.1f}% · price source: {S_['src']}"
+                        + (f"  \n⚠ {S_['msg']}" if S_.get("msg") else ""))
+        ldf = pd.DataFrame(legs)
+        st.dataframe(style_pnl(ldf, ["PnL", "Points", "Return %"]), hide_index=True, **STRETCH)
+        downloads(ldf, "live_open_legs", "lv_legs")
     elif pos:
         g, pts = pos_pnl(pos, ltp)
         c[1].metric("Avg entry", _nz(sum(px * q for px, q in pos_legs(pos)) / pos["qty"]))
         c[2].metric("Stop-loss", "—" if pos["sl"] is None else _nz(pos["sl"]))
         c[3].metric("Target" + (" (display)" if pos["tgt_disp"] else ""), "—" if pos["tgt"] is None else _nz(pos["tgt"]))
         avg_e = sum(px * q for px, q in pos_legs(pos)) / pos["qty"]
-        c[4].metric("Live PnL", f"{g:,.2f}", f"{pts:,.2f} pts · {pts / avg_e * 100:+.2f}%")
+        c[4].markdown(pnl_md("Live PnL", float(g)) + f"  \n{pts:+,.2f} pts · {pts / avg_e * 100:+.2f}%")
         d = st.columns(5)
         d[0].metric("Highest in trade", _nz(pos["hi"]))
         d[1].metric("Lowest in trade", _nz(pos["lo"]))
@@ -4167,7 +4275,7 @@ def history_panel():
     cols = ["Entry Time (IST)", "Exit Time (IST)", "Ticker", "Timeframe", "Strategy", "Leg", "Recommendation", "Entry Price",
             "Exit Price", "Highest Price", "Lowest Price", "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL",
             "Duration", "Exit Reason"]
-    st.dataframe(tr[[c for c in cols if c in tr.columns]].iloc[::-1], hide_index=True, **STRETCH)
+    st.dataframe(style_pnl(tr[[c for c in cols if c in tr.columns]].iloc[::-1], ["Points", "Return %", "Net Return %", "PnL", "Net PnL"]), hide_index=True, **STRETCH)
     downloads(tr, "live_trades", "hist")
     returns_section(tr, "hist", "📈 Returns (live trades)")
 
