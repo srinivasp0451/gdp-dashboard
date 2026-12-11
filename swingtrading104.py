@@ -1998,7 +1998,7 @@ SL_MODES = ["Custom points", "Fixed percentage", "Trailing SL (points)", "Curren
             "Previous candle low/high", "Trailing current candle low/high", "Trailing previous candle low/high",
             "Trailing current swing low/high", "Trailing previous swing low/high", "ATR based SL",
             "Risk reward (SL = points)", "Strategy based exit (opposite signal)", "Reverse EMA crossover",
-            "Step trail (n / l / k)", "Trailing profit stepwise (₹)",
+            "Step trail (n / l / k)", "Trailing profit stepwise (₹)", "Activated SL (after n points in favour)",
             "Chandelier exit (ATR trail from extreme)", "Supertrend trailing SL", "Parabolic SAR trailing SL",
             "Breakeven + R-multiple ladder", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)", "ATR SL + time stop"]
 TG_MODES = ["Custom points", "Fixed percentage", "Trailing target (display only)", "Current candle low/high",
@@ -2008,9 +2008,11 @@ TG_MODES = ["Custom points", "Fixed percentage", "Trailing target (display only)
             "Structure target (next pivot level)", "Fibonacci extension target", "Pivot point target (prev-day R1/S1)",
             "Previous day high/low target", "Adaptive ATR target (ADX scaled)", "Bollinger opposite-band target",
             "Profit give-back (peak retrace %)", "Trailing profit target stepwise (₹, display only)", "No target"]
+ACT_SL = "Activated SL (after n points in favour)"
+ASL_KINDS = ["Custom SL (fixed distance)", "Stepwise SL", "Trailing SL"]
 TP_SL, TP_TG = "Trailing profit stepwise (₹)", "Trailing profit target stepwise (₹, display only)"
 EXIT_MODES = ("Strategy based exit (opposite signal)", "Reverse EMA crossover")
-POINT_SL_MODES = {"Custom points", "Trailing SL (points)", "Risk reward (SL = points)", TP_SL}
+POINT_SL_MODES = {"Custom points", "Trailing SL (points)", "Risk reward (SL = points)", TP_SL, ACT_SL}
 POINT_TG_MODES = {"Custom points", "Trailing target (display only)"}
 SL_ATR_MODES = {"ATR based SL", "Breakeven + R-multiple ladder", "ATR SL + time stop", "Supertrend trailing SL",
                 "Parabolic SAR trailing SL", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)",
@@ -2296,6 +2298,22 @@ def price_trails(p, hi, lo, cfg):
         p["tgt"] = ext + s * cfg["tg_pts"]
     if m == TP_SL or cfg["tg_mode"] == TP_TG:
         profit_trails(p, ext, cfg)
+    if m == ACT_SL:
+        # Initial SL = SL points. Once price has moved asl_n points in favour the chosen SL becomes active (and only ever tightens):
+        #   Custom SL    -> activation price - asl_pts
+        #   Stepwise SL  -> for every asl_step points beyond activation the SL rises one step: activation + steps*asl_step - asl_step_sl
+        #   Trailing SL  -> asl_pts behind the best price
+        if not p.get("asl_px") and s * (ext - p["entry"]) >= cfg["asl_n"]:
+            p["asl_px"] = p["entry"] + s * cfg["asl_n"]
+        if p.get("asl_px"):
+            ap, kind = p["asl_px"], cfg["asl_kind"]
+            if kind.startswith("Trailing"):
+                _raise(p, ext - s * cfg["asl_pts"])
+            elif kind.startswith("Custom"):
+                _raise(p, ap - s * cfg["asl_pts"])
+            elif cfg["asl_step"] > 0:
+                steps = int(max(0.0, s * (ext - ap)) // cfg["asl_step"])
+                _raise(p, ap + s * steps * cfg["asl_step"] - s * cfg["asl_step_sl"])
     A = cfg.get("act")
     if A and A["on"]:
         if not p.get("act_px") and s * (ext - p["entry"]) >= A["pts"]:
@@ -3375,6 +3393,20 @@ def render_sidebar():
             st_n = w_num("n", "sb_st_n", 10.0, box=c1, min_value=0.0001)
             st_l = w_num("l", "sb_st_l", 0.0, box=c2)
             st_k = w_num("k", "sb_st_k", 5.0, box=c3, min_value=0.0)
+        asl_n, asl_kind, asl_pts, asl_step, asl_step_sl = 50.0, ASL_KINDS[0], 20.0, 50.0, 25.0
+        if sl_mode == ACT_SL:
+            st.caption("The SL points above are the initial stop. When price has moved **n points in favour** the chosen SL switches on directly "
+                       "(it only ever tightens): custom = activation price − SL points; stepwise = for every *step* points beyond the activation the SL "
+                       "rises by one step, kept *SL points* behind that level; trailing = SL points behind the best price.")
+            c1, c2 = st.columns(2)
+            asl_n = w_num("Activate after price moves n points in favour", "sb_asl_n", 50.0, box=c1, min_value=0.0001)
+            asl_kind = w_sel("Then use", "sb_asl_kind", ASL_KINDS, ASL_KINDS[0], box=c2)
+            c3, c4 = st.columns(2)
+            if asl_kind.startswith("Stepwise"):
+                asl_step = w_num("Step: every … points in favour", "sb_asl_step", 50.0, box=c3, min_value=0.0001)
+                asl_step_sl = w_num("SL points behind each step", "sb_asl_stepsl", 25.0, box=c4, min_value=0.0)
+            else:
+                asl_pts = w_num("SL / trailing distance (points)", "sb_asl_pts", 20.0, box=c3, min_value=0.0001)
         if sl_mode == "Breakeven + R-multiple ladder":
             st.caption("Initial SL = ATR × mult (= 1R). At +1R → break-even; from +2R the SL trails 1R behind the best price.")
 
@@ -3545,6 +3577,7 @@ def render_sidebar():
         sl_time_n=int(sl_time), tg_fib=float(tg_fib), gb_act=float(gb_act), gb_pct=float(gb_pct), scale=SC, act=ACTV,
         xma=xma, xfast=int(xfast), xslow=int(xslow), costs_on=costs_on, brk_flat=float(brk_flat),
         brk_delivery=float(brk_del), opt_prem=float(opt_prem), opt_delta=float(opt_delta),
+        asl_n=float(asl_n), asl_kind=asl_kind, asl_pts=float(asl_pts), asl_step=float(asl_step), asl_step_sl=float(asl_step_sl),
         tp_step=float(tp_step), tp_conv=bool(tp_conv), tp_n=float(tp_n), tp_l=float(tp_l), tp_k=float(tp_k),
         dhan_orders=dhan_orders, dhan=D, notif=N)
     if dhan_orders and segment == "Spot / no segment":
@@ -3661,6 +3694,8 @@ def cfg_summary(cfg):
     sl = cfg["sl_mode"] + (f" (initial {cfg['sl_pts']:g} pts)" if cfg["sl_mode"] == TP_SL else f" ({cfg['sl_pts']:g} pts)" if cfg["sl_mode"] in ("Custom points", "Trailing SL (points)", "Risk reward (SL = points)") else "")
     tg = cfg["tg_mode"] + (f" ({cfg['tg_pts']:g} pts)" if cfg["tg_mode"] == "Custom points" else
                            f" (1:{cfg['tg_rr']:g})" if cfg["tg_mode"] == "Risk reward" else "")
+    if cfg["sl_mode"] == ACT_SL:
+        sl += f" (n={cfg['asl_n']:g} → {cfg['asl_kind'].split(' (')[0]})"
     if TP_SL in (cfg["sl_mode"], cfg["tg_mode"]):
         tpx = f" (step ₹{cfg['tp_step']:g}" + (f", switch at ₹{cfg['tp_n']:g} → trail SL {cfg['tp_l']:g} / target {cfg['tp_k']:g} pts" if cfg.get("tp_conv") else "") + ")"
         sl += tpx if cfg["sl_mode"] == TP_SL else ""
@@ -7333,6 +7368,282 @@ def tab_zerohero(cfg):
                "optimised values - tune them to the instrument. The chain endpoint is rate limited; data quality (OI refresh, Greeks) is whatever Dhan returns.")
 
 
+# ----------------------------------------------------------------------------
+# Multi-currency returns tab
+# ----------------------------------------------------------------------------
+FX_CCYS = ["INR", "USD", "GBP", "EUR", "CAD", "AUD", "JPY", "CHF", "SGD", "AED", "CNY", "HKD", "NZD", "KRW", "ZAR", "SEK", "NOK", "BRL", "MXN"]
+FX_USD_PER = {"EUR": "EURUSD=X", "GBP": "GBPUSD=X", "AUD": "AUDUSD=X", "NZD": "NZDUSD=X"}      # quoted as USD per 1 unit
+CCY_SUFFIX = {".NS": "INR", ".BO": "INR", ".L": "GBp", ".TO": "CAD", ".V": "CAD", ".CN": "CAD", ".AX": "AUD", ".NZ": "NZD", ".DE": "EUR", ".F": "EUR",
+              ".PA": "EUR", ".AS": "EUR", ".MI": "EUR", ".MC": "EUR", ".BR": "EUR", ".LS": "EUR", ".HE": "EUR", ".VI": "EUR", ".IR": "EUR",
+              ".T": "JPY", ".HK": "HKD", ".SI": "SGD", ".SW": "CHF", ".SS": "CNY", ".SZ": "CNY", ".KS": "KRW", ".KQ": "KRW", ".SA": "BRL",
+              ".MX": "MXN", ".JO": "ZAR", ".ST": "SEK", ".OL": "NOK"}
+CCY_INDEX = {"^FTSE": "GBP", "^GDAXI": "EUR", "^FCHI": "EUR", "^STOXX50E": "EUR", "^N225": "JPY", "^HSI": "HKD", "^AXJO": "AUD", "^GSPTSE": "CAD",
+             "^KS11": "KRW", "^STI": "SGD", "^SSMI": "CHF", "^BVSP": "BRL", "^MXX": "MXN", "^AEX": "EUR", "^IBEX": "EUR"}
+FX_PERIOD_DEFAULTS = {"1d": ["1y", "3y", "5y", "10y"], "3d": ["1y", "3y", "5y", "10y"], "1wk": ["1y", "3y", "5y", "10y"], "1mon": ["1y", "3y", "5y", "10y"],
+                      "1h": ["1mo", "3mo", "6mo", "1y"], "4h": ["1mo", "3mo", "6mo", "1y"], "5m": ["5d", "30d", "60d"], "15m": ["5d", "30d", "60d"],
+                      "1m": ["1d", "5d", "7d"], "3m": ["1d", "5d", "7d"]}
+
+
+def native_ccy(sym):
+    """Best-effort native currency of a Yahoo ticker (override it in the tab if it is wrong)."""
+    u = sym.upper()
+    if u in CCY_INDEX:
+        return CCY_INDEX[u]
+    if u in ("^NSEI", "^NSEBANK", "^BSESN", "^INDIAVIX", "NIFTY_FIN_SERVICE.NS", "^CNXIT", "^CRSLDX") or is_indian(sym):
+        return "INR"
+    for suf, c in CCY_SUFFIX.items():
+        if u.endswith(suf):
+            return c
+    m = re.fullmatch(r"[A-Z]{3}([A-Z]{3})=X", u)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"[A-Z0-9]+-([A-Z]{3})", u)
+    if m:
+        return m.group(1)
+    return "USD"
+
+
+def fx_to_usd_sym(c):
+    """(yahoo ticker, inverse?) giving USD per 1 unit of currency c."""
+    if c in FX_USD_PER:
+        return FX_USD_PER[c], False
+    return f"USD{c}=X", True
+
+
+def align_close(idx, d2, tf):
+    """Close of d2 aligned (period-matched for daily+, forward-filled for intraday) onto the timestamps idx."""
+    if TF_MIN[tf] >= 1440:
+        k1, k2 = _period_keys(idx, tf), _period_keys(d2.index, tf)
+        s2 = pd.Series(d2["close"].to_numpy(float), index=k2)
+        s2 = s2[~s2.index.duplicated(keep="last")].sort_index()
+        return s2.reindex(k1.union(s2.index)).ffill().reindex(k1).to_numpy(float)
+    s2 = d2["close"].astype(float)
+    s2 = s2[~s2.index.duplicated(keep="last")]
+    return s2.reindex(idx.union(s2.index)).ffill().reindex(idx).bfill().to_numpy(float)
+
+
+def fx_usd_series(cfg, c, tf, period, idx, cache):
+    """USD per 1 unit of currency c, aligned on idx (None if the FX data cannot be loaded)."""
+    if c == "USD":
+        return np.ones(len(idx)), None
+    sym, inv = fx_to_usd_sym(c)
+    if (sym, tf, period) not in cache:
+        cache[(sym, tf, period)] = load_for(cfg, sym, tf, period)
+    d, _ex, _st, msg = cache[(sym, tf, period)]
+    if d is None:
+        return None, f"{sym}: {msg}"
+    a = align_close(idx, d, tf)
+    return (1.0 / a if inv else a), None
+
+
+def convert_df(cfg, df, native, target, tf, period, cache):
+    """OHLC of df (in `native`) expressed in `target`: every O/H/L/C is multiplied by that candle's FX close. Returns (df2, msg)."""
+    if native == target:
+        return df, None
+    scale = 0.01 if native == "GBp" else 1.0
+    nat = "GBP" if native == "GBp" else native
+    u_n, e1 = fx_usd_series(cfg, nat, tf, period, df.index, cache)
+    u_t, e2 = fx_usd_series(cfg, target, tf, period, df.index, cache)
+    if u_n is None or u_t is None:
+        return None, e1 or e2
+    f = scale * u_n / u_t
+    out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        out[col] = df[col].to_numpy(float) * f
+    out = out[np.isfinite(out["close"])]
+    return out, None
+
+
+def period_return(df, per, last_ts=None):
+    """% return over the last `per` (calendar window ending at the last candle): last close / close at the window start."""
+    if df is None or len(df) < 2:
+        return None, None, None
+    last = df.index[-1]
+    cut = last - pd.Timedelta(days=period_days(per))
+    if df.index[0] > cut + pd.Timedelta(days=max(2, period_days(per) * 0.05)):
+        return None, None, None                       # data does not reach back that far
+    i = int(df.index.searchsorted(cut, side="right")) - 1
+    i = max(i, 0)
+    a, b = float(df["close"].iloc[i]), float(df["close"].iloc[-1])
+    return (b / a - 1) * 100 if a else None, a, b
+
+
+def fx_heat(z, xs, ys, title, h=None):
+    arr = np.array([[np.nan if v is None else v for v in r] for r in z], float)
+    lim = np.nanmax(np.abs(arr)) if np.isfinite(arr).any() else 1.0
+    txt = [[("" if not np.isfinite(v) else f"{v:+.1f}%") for v in r] for r in arr]
+    fig = go.Figure(go.Heatmap(z=arr, x=xs, y=ys, colorscale=[[0, "#c62828"], [0.5, "#2b2f3a"], [1, "#1b8f4c"]], zmid=0, zmin=-lim, zmax=lim, text=txt,
+                               texttemplate="%{text}", textfont=dict(color="#ffffff", size=12), hoverongaps=False, colorbar=dict(title="%")))
+    fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
+                      height=h or max(260, 56 * len(ys) + 140), margin=dict(l=10, r=10, t=50, b=10))
+    fig.update_yaxes(autorange="reversed")
+    return brighten(fig)
+
+
+def fx_calendar(df, tf):
+    """Year × month % returns (daily+ data) or weekday × hour average candle return (intraday)."""
+    c = df["close"]
+    if TF_MIN[tf] >= 1440:
+        loc = c.copy()
+        loc.index = loc.index.tz_localize(None) if loc.index.tz is not None else loc.index
+        m = loc.resample("ME").last().pct_change().dropna() * 100
+        if m.empty:
+            return None
+        t = pd.DataFrame({"y": m.index.year, "m": m.index.month, "v": m.values}).pivot_table(index="y", columns="m", values="v", aggfunc="last")
+        t = t.reindex(columns=range(1, 13))
+        return t.sort_index(), ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], "Monthly returns (year × month)"
+    r = c.pct_change() * 100
+    idx = r.index.tz_convert(IST) if r.index.tz is not None else r.index
+    t = pd.DataFrame({"d": idx.dayofweek, "h": idx.hour, "v": r.values}).dropna().pivot_table(index="d", columns="h", values="v", aggfunc="mean")
+    t.index = [["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i] for i in t.index]
+    return t, [f"{h:02d}h" for h in t.columns], "Average candle return by weekday × hour (IST)"
+
+
+def tab_currency(cfg):
+    st.subheader("💱 Multi-currency returns")
+    st.caption("Look at any ticker in other currencies: charts with indicators, returns per timeframe / period, OHLC tables and heat-maps. "
+               "Prices are converted candle by candle with that candle's FX close (Yahoo FX pairs, period-matched like TradingView ratios), so the "
+               "result is what an investor holding that currency experienced. Ratio / difference tickers are shown unconverted.")
+    syms = ticker_multi("fx", default=[], custom_default=cfg["sym"])
+    st.button("Use sidebar ticker", on_click=lambda s_: st.session_state.update({"fx_custom": s_}), args=(cfg["sym"],), key="fx_use_sb")
+    a = st.columns([3, 1, 1])
+    ccys = a[0].multiselect("Currencies to compare (default INR)", FX_CCYS + ["Native"], default=["INR"], key="fx_ccys")
+    tf = w_sel("Timeframe", "fx_tf", TF_LIST, "1d", box=a[1])
+    show_n = w_num("Rows in OHLC table", "fx_rows", 100, box=a[2], min_value=5, step=10)
+    pers = st.multiselect("Periods (returns table / heat-map)", TF_PERIODS[tf], default=[p_ for p_ in FX_PERIOD_DEFAULTS.get(tf, TF_PERIODS[tf][:3]) if p_ in TF_PERIODS[tf]],
+                          key=f"fx_pers_{tf}")
+    syms = [s_ for s_ in dict.fromkeys(syms)]
+    nat_over = {}
+    if syms:
+        with st.expander("Native currency of each ticker (auto-detected - change if wrong)"):
+            cc = st.columns(min(4, len(syms)))
+            for i, s_ in enumerate(syms):
+                d0 = "Native" if is_pair(s_) else native_ccy(s_)
+                opts = FX_CCYS + ["GBp"]
+                key = f"fx_nat_{slug(s_)}"
+                if is_pair(s_):
+                    cc[i % len(cc)].caption(f"{s_}: pair ticker (not converted)")
+                    continue
+                st.session_state.setdefault(key, d0 if d0 in opts else "USD")
+                nat_over[s_] = cc[i % len(cc)].selectbox(s_, opts, key=key)
+    c1, c2, c3 = st.columns(3)
+    k = w_num("Swing strength (bars each side)", "fx_k", 3, box=c1, min_value=1)
+    show_bars = w_num("Candles to display", "fx_bars", 250, box=c2, min_value=20, step=10)
+    height = w_num("Chart height (px)", "fx_h", 600, box=c3, min_value=250, step=50)
+    inds = st.multiselect("Indicators (none selected = clean candles)", list(CA_IND.keys()), key="fx_inds")
+    sel = {}
+    if inds:
+        with st.expander("Indicator settings", expanded=False):
+            cols = st.columns(min(4, len(inds)))
+            for i, nm in enumerate(inds):
+                with cols[i % len(cols)]:
+                    st.markdown(f"**{nm}**")
+                    sel[nm] = ca_params(nm, CA_IND[nm][1]) if CA_IND[nm][1] else {}
+    if st.button("💱 Load & convert", type="primary", key="fx_run", disabled=not (syms and ccys and pers)):
+        maxper = max(pers, key=period_days)
+        cache, raw, conv, errs = {}, {}, {}, []
+        with st.spinner("Fetching tickers and FX pairs (0.3 s throttled)…"):
+            for s_ in syms:
+                df, _ex, _start, msg = load_for(cfg, s_, tf, maxper)
+                if df is None:
+                    errs.append(f"{s_}: {msg}")
+                    continue
+                raw[s_] = df
+                nat = None if is_pair(s_) else nat_over.get(s_, native_ccy(s_))
+                for c_ in ccys:
+                    if nat is None or c_ == "Native":
+                        conv[(s_, c_)] = (df, "native", nat or "native")
+                        continue
+                    d2, e = convert_df(cfg, df, nat, c_, tf, maxper, cache)
+                    if d2 is None:
+                        errs.append(f"{s_} → {c_}: {e}")
+                        continue
+                    conv[(s_, c_)] = (d2, nat, c_)
+        st.session_state["fx_data"] = {"tf": tf, "pers": list(pers), "raw": raw, "conv": conv, "errs": errs, "ccys": list(ccys), "syms": list(raw.keys())}
+    D = st.session_state.get("fx_data")
+    if not D:
+        return
+    for e in D["errs"]:
+        st.warning(e)
+    if not D["conv"]:
+        return
+    tf_, pers_ = D["tf"], D["pers"]
+    st.caption(f"Showing {tf_} · periods {', '.join(pers_)}. Change tickers / currencies / timeframe and press the button again to reload; indicators and display options apply instantly.")
+    # ---- returns table ------------------------------------------------------------------------------
+    rows = []
+    for (s_, c_), (d2, nat, tgt) in D["conv"].items():
+        d0 = D["raw"][s_]
+        for p_ in pers_:
+            r2, a2, b2 = period_return(d2, p_)
+            r0, _a0, _b0 = period_return(d0, p_)
+            rows.append({"Ticker": s_, "Currency": tgt if nat != "native" else "native", "Period": p_, "Start": None if a2 is None else round(a2, 4),
+                         "End": None if b2 is None else round(b2, 4), "Return %": None if r2 is None else round(r2, 2),
+                         "Return % (native ccy)": None if r0 is None else round(r0, 2),
+                         "Currency effect %": None if (r2 is None or r0 is None) else round(r2 - r0, 2)})
+    rt = pd.DataFrame(rows)
+    st.markdown("#### Returns by currency and period")
+    st.dataframe(style_pnl(rt, ["Return %", "Return % (native ccy)", "Currency effect %"]), hide_index=True, **STRETCH)
+    st.caption("Return = last close ÷ close at the start of the period − 1, in the shown currency. 'Currency effect' = return in that currency minus the return in the "
+               "ticker's own currency (what FX added or took away). Blank = the loaded data does not reach back that far.")
+    downloads(rt, f"currency_returns_{tf_}", "fx_rt_dl")
+    # ---- charts + OHLC ------------------------------------------------------------------------------
+    st.markdown("#### Chart and OHLC data")
+    shown = list(dict.fromkeys(c_ for (_s, c_) in D["conv"]))
+    disp = st.selectbox("Currency for the chart / OHLC table", shown, index=0, key="fx_disp")
+    items = [s_ for s_ in D["syms"] if (s_, disp) in D["conv"]]
+    tabs = st.tabs(items) if len(items) > 1 else [st.container()]
+    for tb, s_ in zip(tabs, items):
+        with tb:
+            d2, nat, tgt = D["conv"][(s_, disp)]
+            X = Ctx(d2, tf_, int(k))
+            lab = f"{s_} in {tgt}" if nat != "native" else s_
+            last, prev = float(d2["close"].iloc[-1]), float(d2["close"].iloc[-2])
+            m = st.columns(4)
+            m[0].metric(lab, fp(last), f"{(last / prev - 1) * 100:+.2f}%")
+            m[1].metric("Native currency", nat if nat != "native" else "-")
+            m[2].metric("Last candle (IST)", fmt_ts(d2.index[-1])[5:16])
+            m[3].button("⬅ Apply to sidebar", on_click=cb_apply, args=(s_, tf_, D["pers"][-1]), key=f"fx_apply_{slug(s_)}")
+            st.plotly_chart(ca_figure(d2, X, 0, sel, f"{lab} ({tf_})", s_, tf_, show_bars=int(show_bars), height=int(height)),
+                            key=f"fx_chart_{slug(s_)}", **STRETCH)
+            if len(D["ccys"]) > 1 or nat != "native":
+                reb = go.Figure()
+                for (s2, c2_), (dd, nn, tt) in D["conv"].items():
+                    if s2 != s_:
+                        continue
+                    z = dd["close"].tail(int(show_bars))
+                    reb.add_trace(go.Scatter(x=z.index.tz_localize(None) if z.index.tz is not None else z.index, y=z / z.iloc[0] * 100, name=tt, mode="lines"))
+                d0 = D["raw"][s_]["close"].tail(int(show_bars))
+                reb.add_trace(go.Scatter(x=d0.index.tz_localize(None) if d0.index.tz is not None else d0.index, y=d0 / d0.iloc[0] * 100,
+                                         name=f"{nat if nat != 'native' else 'as quoted'} (own currency)", mode="lines", line=dict(dash="dot", color="#ffffff")))
+                reb.update_layout(title=f"{s_} rebased to 100 (last {int(show_bars)} candles) - same ticker, different currencies", template="plotly_dark",
+                                  paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0))
+                st.plotly_chart(brighten(reb), key=f"fx_reb_{slug(s_)}", **STRETCH)
+            t = d2[["open", "high", "low", "close"]].copy()
+            t["Change (pts)"] = t["close"].diff()
+            t["Change %"] = t["close"].pct_change() * 100
+            t["Candle (pts)"] = t["close"] - t["open"]
+            t["Candle %"] = (t["close"] / t["open"] - 1) * 100
+            t.index = [fmt_ts(i) for i in t.index]
+            t.index.name = "Time (IST)"
+            t = t.tail(int(show_n)).iloc[::-1].reset_index()
+            t = t.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"})
+            fmt = {c_: "{:,.4f}" for c_ in ("Open", "High", "Low", "Close", "Change (pts)", "Candle (pts)")}
+            fmt.update({c_: "{:+.2f}%" for c_ in ("Change %", "Candle %")})
+            st.markdown(f"**OHLC - {lab} ({tf_}, newest first)**")
+            st.dataframe(style_pnl(t, ["Change (pts)", "Change %", "Candle (pts)", "Candle %"]).format(fmt, na_rep="-"), hide_index=True, height=420, **STRETCH)
+            downloads(t, f"ohlc_{slug(s_)}_{tgt}_{tf_}", f"fx_ohlc_{slug(s_)}")
+            cal = fx_calendar(d2, tf_)
+            if cal is not None:
+                tt_, xs, ttl = cal
+                st.plotly_chart(fx_heat(tt_.values.tolist(), xs, [str(i) for i in tt_.index], f"{lab} - {ttl}"), key=f"fx_cal_{slug(s_)}", **STRETCH)
+    # ---- heat-map of period returns -------------------------------------------------------------------
+    st.markdown("#### Heat-map: return % by ticker / currency and period")
+    ylab = [f"{s_} ({tgt if nat != 'native' else 'native'})" for (s_, c_), (d2, nat, tgt) in D["conv"].items()]
+    z = [[period_return(d2, p_)[0] for p_ in pers_] for (_k, (d2, _n, _t)) in D["conv"].items()]
+    st.plotly_chart(fx_heat(z, pers_, ylab, f"Returns % - {tf_} data"), key="fx_heat_main", **STRETCH)
+    st.caption("Educational analysis from Yahoo data; FX conversion uses the candle's FX close, so intraday results depend on the quality of Yahoo's FX feed.")
+
+
 def tab_straddle(cfg):
     st.subheader("🎭 Straddle analysis")
     st.caption("How much a straddle (ATM CE + ATM PE) costs on day 1 of an expiry cycle and how that premium decays until expiry. "
@@ -7473,9 +7784,9 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
-                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero"])
+                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns"])
     with t1:
         tab_backtest(cfg)
     with t2:
@@ -7498,6 +7809,8 @@ def main():
         tab_scv(cfg)
     with t11:
         tab_zerohero(cfg)
+    with t12:
+        tab_currency(cfg)
 
 
 main()
