@@ -8476,10 +8476,9 @@ def tab_patterns(cfg):
         return
     rows = R["rows"]
     st.markdown(f"**{len(rows)} pattern hits on {len({r_['Ticker'] for r_ in rows})} of {R['n']} tickers** · {R['tf']} / {R['per']} · {R['ts']}")
-    f1, f2, f3 = st.columns([2, 2, 1])
+    f1, f2 = st.columns([2, 2])
     bias_f = f1.multiselect("Bias", ["Bullish", "Bearish", "Neutral"], default=["Bullish", "Bearish", "Neutral"], key="ps_bias")
     pat_f = f2.multiselect("Pattern", sorted({r_["Pattern"] for r_ in rows}), default=[], key="ps_patf", help="Empty = all patterns")
-    nch = int(f3.number_input("Charts to draw", min_value=0, value=6, step=1, key="ps_nch"))
     view = [r_ for r_ in rows if r_["Bias"] in bias_f and (not pat_f or r_["Pattern"] in pat_f)]
     if view:
         tbl = pd.DataFrame([{k_: v_ for k_, v_ in r_.items() if k_ != "_p"} for r_ in view])
@@ -8489,7 +8488,29 @@ def tab_patterns(cfg):
         st.button("⬅ Apply to sidebar", on_click=cb_apply, args=(pick, R["tf"], R["per"]), key="ps_apply")
     else:
         st.info("No pattern matches the current filters." if rows else "None of the selected patterns is active right now.")
-    for n_, r_ in enumerate(view[:nch]):
+    labels = [f"{r_['Ticker']} · {r_['Pattern']}" + (f" · {r_['Status']}" if r_["Status"] else "") for r_ in view]
+    labels = [f"{l_} ({i_})" if labels.count(l_) > 1 else l_ for i_, l_ in enumerate(labels)]
+    if view:
+        g1, g2 = st.columns([3, 1])
+        mode = g2.radio("Charts", ["Choose", "One per ticker", "All matches"], key="ps_mode", horizontal=False,
+                        help="Choose = pick any ticker / pattern rows below. One per ticker = first hit of every ticker. All = every filtered row (can be slow).")
+        if mode == "Choose":
+            chosen = g1.multiselect("Rows to plot (any ticker / pattern)", labels, default=labels[:1], key="ps_choose")
+            idxs = [labels.index(c_) for c_ in chosen if c_ in labels]
+        elif mode == "One per ticker":
+            seen, idxs = set(), []
+            for i_, r_ in enumerate(view):
+                if r_["Ticker"] not in seen:
+                    seen.add(r_["Ticker"])
+                    idxs.append(i_)
+        else:
+            idxs = list(range(len(view)))
+        if len(idxs) > 40:
+            st.warning(f"{len(idxs)} charts requested - drawing the first 40 only.")
+            idxs = idxs[:40]
+    else:
+        idxs = []
+    for n_, r_ in [(i_, view[i_]) for i_ in idxs]:
         df = R["data"][r_["Ticker"]]
         X = Ctx(df, R["tf"], int(R["P"]["k"]))
         st.markdown(f"##### {PAT_ICON.get(r_['_p']['bias'], '🟣')} {r_['Ticker']} - {r_['Pattern']} · {r_['Status']}")
