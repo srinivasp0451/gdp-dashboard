@@ -6963,6 +6963,84 @@ def scv_figure(d, title, n, height=760):
     return brighten(fig)
 
 
+SCV_INDEX_FILES = {          # universe label -> niftyindices.com constituent file
+    "Nifty 50": "ind_nifty50list", "Nifty Next 50": "ind_niftynext50list", "Nifty 100": "ind_nifty100list",
+    "Nifty 200": "ind_nifty200list", "Nifty 500": "ind_nifty500list", "Nifty Midcap 100": "ind_niftymidcap100list",
+    "Nifty Smallcap 100": "ind_niftysmallcap100list",
+}
+SCV_INDEX_SYMS = {"^NSEI": "Nifty 50", "^NSMIDCP": "Nifty Next 50", "^CNX100": "Nifty 100", "^CNX200": "Nifty 200",
+                  "^CRSLDX": "Nifty 500", "NIFTY_MIDCAP_100.NS": "Nifty Midcap 100", "^CNXSC": "Nifty Smallcap 100"}
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def index_constituents(label):
+    """Constituent stock symbols (Yahoo style, '.NS') of an NSE index -> (list, error message or '')."""
+    fn = SCV_INDEX_FILES[label]
+    errs = []
+    for url in (f"https://www.niftyindices.com/IndexConstituent/{fn}.csv", f"https://nsearchives.nseindia.com/content/indices/{fn}.csv"):
+        try:
+            r = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            d = pd.read_csv(io.StringIO(r.text))
+            col = next((c_ for c_ in d.columns if c_.strip().lower() == "symbol"), None)
+            if col is None:
+                raise ValueError("no Symbol column")
+            out = [f"{str(s_).strip()}.NS" for s_ in d[col].dropna() if str(s_).strip()]
+            if out:
+                return out, ""
+        except Exception as e:  # noqa
+            errs.append(f"{type(e).__name__}: {e}")
+    if label == "Nifty 50":
+        return [f"{s_}.NS" for s_ in NIFTY50_STOCKS], "live list unavailable - using the built-in Nifty 50 list"
+    return [], f"Could not download the {label} list ({'; '.join(errs)[:200]})"
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def fno_stock_names():
+    """Underlying symbols of all stock futures in the Dhan master (the only stocks that have open interest data)."""
+    try:
+        m = dhan_master()
+        sub = m[(m["EXCH_ID"] == "NSE") & (m["INSTRUMENT"] == "FUTSTK")]
+        return sorted(sub["UNDERLYING_SYMBOL"].astype(str).str.upper().str.strip().unique().tolist()), ""
+    except Exception as e:  # noqa
+        return [], f"{type(e).__name__}: {e}"
+
+
+def scv_universe(uni, picked, fno_only):
+    """-> (symbols, notes). Broad-index tickers are expanded to their constituent stocks."""
+    notes, syms = [], []
+    labels = [uni] if uni in SCV_INDEX_FILES else []
+    if uni == "All F&O stocks":
+        names, err = fno_stock_names()
+        if err or not names:
+            notes.append(f"F&O list unavailable ({err or 'Dhan master empty'}) - check your network / try again.")
+        return [f"{n_}.NS" for n_ in names], notes
+    if uni.startswith("Ticker list"):
+        for s_ in picked:
+            if s_ in SCV_INDEX_SYMS and s_ != "^NSEI":
+                labels.append(SCV_INDEX_SYMS[s_])
+                notes.append(f"{s_} is an index without futures - expanded to its {SCV_INDEX_SYMS[s_]} stocks.")
+            else:
+                syms.append(s_)
+    for lb in labels:
+        lst, err = index_constituents(lb)
+        if err:
+            notes.append(f"{lb}: {err}")
+        syms += lst
+    syms = list(dict.fromkeys(syms))
+    if fno_only and syms:
+        names, err = fno_stock_names()
+        if names:
+            ns = set(names)
+            keep = [s_ for s_ in syms if is_pair(s_) or ticker_class(s_) != "stock" or dhan_name(s_) in ns]
+            if len(keep) < len(syms):
+                notes.append(f"{len(syms) - len(keep)} of {len(syms)} stocks have no futures (no open interest) and were skipped.")
+            syms = keep
+        elif err:
+            notes.append(f"F&O filter skipped ({err}).")
+    return syms, notes
+
+
 def scv_load(cfg, sym, tf, days):
     c = cfg["creds"]
     if not (c.get("client_id") and c.get("token")):
@@ -7000,8 +7078,19 @@ def tab_scv(cfg):
     st.caption("Keeps only tickers where **price starts rising, open interest starts falling, change-in-OI turns (more) negative and volume starts rising** "
                "- the footprint of short covering. Open interest comes from the near-month **futures** contract via Dhan (Yahoo has no OI), so tick "
                "'Use Dhan data' in the sidebar. Indian stocks / indices only.")
-    syms = ticker_multi("scv", default=[], custom_default="RELIANCE.NS, SBIN.NS, TATASTEEL.NS", title="Stocks / tickers")
-    syms = [s_ for s_ in dict.fromkeys(syms) if not is_pair(s_)]
+    u1, u2 = st.columns([2, 2])
+    uni = u1.selectbox("Universe", ["Ticker list (dropdown / custom)", "All F&O stocks"] + list(SCV_INDEX_FILES),
+                       key="scv_uni", help="Nifty 50 / Next 50 / 100 / 200 / 500 etc. are downloaded from niftyindices.com (cached 24 h).")
+    fno_only = u2.checkbox("Only stocks with futures (open interest exists)", value=True, key="scv_fno",
+                           help="Non-F&O stocks have no OI, so they can never match - skipping them saves time.")
+    picked = []
+    if uni.startswith("Ticker list"):
+        picked = ticker_multi("scv", default=[], custom_default="RELIANCE.NS, SBIN.NS, TATASTEEL.NS", title="Stocks / tickers")
+        picked = [s_ for s_ in dict.fromkeys(picked) if not is_pair(s_)]
+    syms, unotes = scv_universe(uni, picked, fno_only)
+    for nt in unotes:
+        st.caption(f"ℹ️ {nt}")
+    st.caption(f"{len(syms)} symbols → about {len(syms) * REQUEST_DELAY:.0f}s minimum (0.3 s between requests)")
     a = st.columns(6)
     tf = w_sel("Timeframe", "scv_tf", SCV_TFS, "15m", box=a[0])
     days = w_num("Period (days of history)", "scv_days", 10, box=a[1], min_value=1)
