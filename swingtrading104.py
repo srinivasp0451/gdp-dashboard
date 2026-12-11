@@ -6941,25 +6941,66 @@ def scv_evaluate(df, n=3, vol_x=1.2, recent=1, strict=True, min_price_pct=0.0):
     return d
 
 
-def scv_figure(d, title, n, height=760):
+SCV_PHASES = [("Short covering", "#ffd400"), ("Long build-up", "#2ebd85"), ("Short build-up", "#f6465d"), ("Long unwinding", "#ff9f43")]
+
+
+def scv_phase(d, n):
+    """Classic price / open-interest read per bar over the last n bars:
+    price up + OI down = Short covering | price up + OI up = Long build-up | price down + OI up = Short build-up | price down + OI down = Long unwinding."""
+    dp, do = d["close"] - d["close"].shift(n), d["oi"] - d["oi"].shift(n)
+    ph = np.where(dp > 0, np.where(do < 0, "Short covering", "Long build-up"),
+                  np.where(dp < 0, np.where(do > 0, "Short build-up", "Long unwinding"), ""))
+    ph = np.where(dp.isna() | do.isna() | (do == 0), "", ph)
+    return pd.Series(ph, index=d.index)
+
+
+def scv_breaks(x, sym, tf):
+    """Hide non-trading time (nights, weekends AND exchange holidays) so candles are contiguous and fill the width."""
+    rb = list(rbreaks(sym, tf)) if sym else [dict(bounds=["sat", "mon"])]
+    if rb and (tf is None or TF_MIN.get(tf, 0) < 10080):
+        try:
+            days = pd.DatetimeIndex(x).normalize().unique()
+            have = set(days)
+            miss = [t_.strftime("%Y-%m-%d") for t_ in pd.date_range(days.min(), days.max(), freq="D") if t_.weekday() < 5 and t_ not in have]
+            if miss:
+                rb.append(dict(values=miss))
+        except Exception:
+            pass
+    return rb
+
+
+def scv_figure(d, title, n, height=900, sym=None, tf=None):
     from plotly.subplots import make_subplots
     x = d.index.tz_convert(IST).tz_localize(None) if d.index.tz is not None else d.index
-    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.46, 0.18, 0.18, 0.18],
-                        subplot_titles=("Price", "Open interest", "Change in OI", "Volume (average overlay)"))
-    fig.add_trace(go.Candlestick(x=x, open=d["open"], high=d["high"], low=d["low"], close=d["close"], name="Price",
-                                 increasing_line_color="#26a69a", decreasing_line_color="#ef5350"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=x, y=d["oi"], name="OI", line=dict(color="#4fc3f7", width=1.6)), row=2, col=1)
-    fig.add_trace(go.Bar(x=x, y=d["doi"], name="ΔOI", marker_color=np.where(d["doi"].fillna(0) >= 0, "#26a69a", "#ef5350")), row=3, col=1)
-    fig.add_trace(go.Bar(x=x, y=d["volume"], name="Volume", marker_color="rgba(160,170,190,0.55)"), row=4, col=1)
-    fig.add_trace(go.Scatter(x=x, y=d["volume"].rolling(max(n + 1, 2)).mean(), name=f"Avg volume ({n + 1})", line=dict(color="#ffd400", width=1.6)), row=4, col=1)
+    fig = make_subplots(rows=5, cols=1, shared_xaxes=True, vertical_spacing=0.02, row_heights=[0.44, 0.05, 0.17, 0.16, 0.18],
+                        subplot_titles=("Price", "Phase", "Open interest", "Change in OI", "Volume (average overlay)"))
+    fig.add_trace(go.Candlestick(x=x, open=d["open"], high=d["high"], low=d["low"], close=d["close"], name="Price", whiskerwidth=0.6,
+                                 increasing=dict(line=dict(color="#2ebd85", width=1), fillcolor="#2ebd85"),
+                                 decreasing=dict(line=dict(color="#f6465d", width=1), fillcolor="#f6465d")), row=1, col=1)
+    ph = d["phase"] if "phase" in d else scv_phase(d, n)
+    for nm, col in SCV_PHASES:
+        m_ = (ph == nm).to_numpy()
+        if m_.any():
+            fig.add_trace(go.Bar(x=x[m_], y=np.ones(int(m_.sum())), name=nm, marker_color=col, marker_line_width=0,
+                                 hovertemplate=nm + "<extra></extra>"), row=2, col=1)
+    fig.add_trace(go.Scatter(x=x, y=d["oi"], name="OI", line=dict(color="#4fc3f7", width=1.6)), row=3, col=1)
+    fig.add_trace(go.Bar(x=x, y=d["doi"], name="ΔOI", marker_color=np.where(d["doi"].fillna(0) >= 0, "#26a69a", "#ef5350")), row=4, col=1)
+    fig.add_trace(go.Bar(x=x, y=d["volume"], name="Volume", marker_color="rgba(160,170,190,0.55)"), row=5, col=1)
+    fig.add_trace(go.Scatter(x=x, y=d["volume"].rolling(max(n + 1, 2)).mean(), name=f"Avg volume ({n + 1})", line=dict(color="#ffd400", width=1.6)), row=5, col=1)
     hits = d[d["hit"].fillna(False)]
     if len(hits):
         xh = hits.index.tz_convert(IST).tz_localize(None) if hits.index.tz is not None else hits.index
-        fig.add_trace(go.Scatter(x=xh, y=hits["low"] * 0.998, mode="markers", name="Short-covering start",
+        fig.add_trace(go.Scatter(x=xh, y=hits["low"] * 0.998, mode="markers", name="Short-covering signal",
                                  marker=dict(symbol="triangle-up", size=11, color="#ffd400")), row=1, col=1)
-    fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=height,
-                      xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=60, b=10), legend=dict(orientation="h", y=1.04, x=0), bargap=0.1)
-    fig.update_xaxes(gridcolor="rgba(255,255,255,0.05)", rangebreaks=[dict(bounds=["sat", "mon"])])
+        fig.add_annotation(x=xh[-1], y=float(hits["low"].iloc[-1]) * 0.996, text="<b>SHORT COVERING</b>", showarrow=True, arrowcolor="#ffd400",
+                           ay=34, ax=0, font=dict(size=12, color="#ffd400"), bgcolor="rgba(14,17,23,0.85)", row=1, col=1)
+    now = str(ph.iloc[-1]) or "no clear phase"
+    fig.update_layout(title=dict(text=f"{title}  -  now: <b>{now}</b>", x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
+                      height=height, xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=70, b=10), hovermode="x unified",
+                      legend=dict(orientation="h", y=1.05, x=0), bargap=0.05, barmode="overlay")
+    fig.update_xaxes(gridcolor="rgba(255,255,255,0.05)", rangebreaks=scv_breaks(x, sym, tf), rangeslider_visible=False)
+    fig.update_yaxes(visible=False, range=[0, 1], row=2, col=1)
+    fig.update_yaxes(side="right", row=1, col=1)
     return brighten(fig)
 
 
@@ -7055,13 +7096,15 @@ def scv_panel(cfg, syms, tf, days, n, vol_x, recent, strict, minp, show_all, bar
         prog.progress((i + 1) / len(syms), text=f"{sym} ({i + 1}/{len(syms)})")
         df, msg = scv_load(cfg, sym, tf, days)
         if df is None or len(df) < n + 6 or df["oi"].isna().all():
-            rows.append({"Ticker": sym, "Match": False, "Note": msg or "not enough candles / no OI"})
+            rows.append({"Ticker": sym, "Match": False, "Phase now": "-", "Signal": "-", "Note": msg or "not enough candles / no OI"})
             continue
         d = scv_evaluate(df, n, vol_x, recent, strict, minp)
+        d["phase"] = scv_phase(d, n)
         w = d.tail(int(recent))
         hit = bool(w["hit"].any())
         l = w[w["hit"]].iloc[-1] if hit else d.iloc[-1]
-        rows.append({"Ticker": sym, "Match": hit, "Price": round(float(l["close"]), 2),
+        rows.append({"Ticker": sym, "Match": hit, "Phase now": (d["phase"].iloc[-1] or "no clear phase"),
+                     "Signal": "Short covering" if hit else "-", "Price": round(float(l["close"]), 2),
                      f"Price chg % ({n} bars)": round((l["close"] / d["close"].iloc[-1 - n] - 1) * 100, 2),
                      "OI": int(l["oi"]), f"OI chg % ({n} bars)": round((l["oi"] / d["oi"].iloc[-1 - n] - 1) * 100, 2), "ΔOI": int(l["doi"]) if np.isfinite(l["doi"]) else None,
                      "Volume": int(l["volume"]), "Vol ÷ avg": round(float(l["volume"] / l["vavg"]), 2) if l["vavg"] else None,
@@ -7104,6 +7147,7 @@ def tab_scv(cfg):
     bars = w_num("Candles to plot", "scv_bars", 150, box=b[2], min_value=30, step=10)
     auto = w_chk("Auto-refresh (live)", "scv_auto", False, box=b[3])
     every = w_num("Refresh every (s)", "scv_every", 60, box=b[4], min_value=10)
+    show_rows = st.checkbox("Show all scanned tickers in the table (incl. non-matches and other phases)", value=False, key="scv_rows")
     st.caption("Strict: the move has just turned - e.g. price rises after the previous n bars were flat/down, OI falls after rising/flat, ΔOI turns lower and negative, "
                "volume jumps above its recent average. Relaxed: all four simply hold over the last n bars.")
     run = st.button("🔍 Scan", type="primary", key="scv_run", disabled=not syms)
@@ -7119,8 +7163,14 @@ def tab_scv(cfg):
             return
         tbl = R["tbl"]
         hits = tbl[tbl["Match"]] if "Match" in tbl else tbl
-        st.markdown(f"**{len(hits)} of {len(tbl)} tickers match** · {R['tf']} · updated {R['ts']}")
-        st.dataframe(tbl, hide_index=True, **STRETCH)
+        st.markdown(f"**{len(hits)} of {len(tbl)} tickers show short covering** · {R['tf']} · updated {R['ts']}")
+        shown = tbl if show_rows else hits
+        if len(shown):
+            st.dataframe(shown, hide_index=True, **STRETCH)
+        bad = tbl[tbl.get("Note", pd.Series("", index=tbl.index)).fillna("") != ""] if "Note" in tbl else tbl.iloc[0:0]
+        if len(bad) and not show_rows:
+            with st.expander(f"{len(bad)} tickers could not be scanned (no futures / no data)"):
+                st.dataframe(bad[["Ticker", "Note"]], hide_index=True, **STRETCH)
         downloads(tbl, "short_covering_scan", "scv_dl")
         if len(hits):
             pick = st.selectbox("Apply a matched ticker to the sidebar", list(hits["Ticker"]), key="scv_pick")
@@ -7128,9 +7178,11 @@ def tab_scv(cfg):
         plot = list(R["store"]) if show_all else list(hits["Ticker"]) if len(hits) else []
         for sym in plot:
             d = R["store"][sym].tail(int(bars))
-            st.plotly_chart(scv_figure(d, f"{sym} ({R['tf']}) - futures OI", R["n"]), key=f"scv_ch_{slug(sym)}", **STRETCH)
+            st.plotly_chart(scv_figure(d, f"{sym} ({R['tf']}) - futures OI", R["n"], sym=sym, tf=R["tf"]), key=f"scv_ch_{slug(sym)}", **STRETCH)
         if not plot and len(tbl):
-            st.info("No ticker matches right now." + ("" if tbl.get("Note", pd.Series(dtype=str)).fillna("").eq("").all() else " See the Note column for data problems."))
+            st.info("No ticker shows short covering right now." + ("" if not len(bad) else " Some tickers had data problems - see the list above / tick 'Show all scanned tickers'."))
+        st.caption("Phase legend (price vs open interest over the last n bars): **Short covering** = price ↑ & OI ↓ · Long build-up = price ↑ & OI ↑ · "
+                   "Short build-up = price ↓ & OI ↑ · Long unwinding = price ↓ & OI ↓.")
     st.fragment(run_every=int(every) if auto else None)(show)()
 
 
@@ -7861,6 +7913,600 @@ def tab_straddle(cfg):
     downloads(show.round(4), f"straddle_{slug(r['sym'])}_{r['start']}_{r['expiry']}", "sa_dl")
 
 
+# ----------------------------------------------------------------------------
+# Chart-pattern screener tab
+# ----------------------------------------------------------------------------
+PS_EXISTING = {      # screener name -> name understood by detect_patterns()
+    "Cup & handle": "Cup & handle", "Ascending triangle": "Ascending triangle", "Descending triangle": "Descending triangle",
+    "Symmetrical triangle": "Symmetrical (converging) triangle", "Rising wedge": "Rising wedge", "Falling wedge": "Falling wedge",
+    "Parallel channel": "Parallel channel", "Trendline (uptrend / downtrend line)": "Trendlines",
+    "Head & shoulders / inverse": "Head & shoulders (and inverse)", "V-shape recovery / inverted V": "V-shape / inverted V",
+    "Double top / bottom": "Double top / bottom", "Flag & pole (bull / bear)": "Flag & pole (bull / bear)",
+    "Rounding bottom / top": "Rounding bottom / top",
+}
+PS_NEW = [
+    "Triangle breakout / breakdown & retest", "Trendline breakout / breakdown & retest", "Equal highs", "Equal lows",
+    "Equilibrium (50% of range)", "Inside bar", "Inside bar breakout / breakdown & retest",
+    "AMD (accumulation → manipulation → distribution)", "Under consolidation", "Consolidation breakout / breakdown & retest",
+    "Multi-year breakout / breakdown", "Multi-month breakout / breakdown", "Multi-week breakout / breakdown",
+    "Volume breakout", "Volume spike (n× average volume)",
+]
+PS_ALL = list(PS_EXISTING) + PS_NEW
+PS_DEFAULT = dict(k=3, lookback=150, tol=0.5, recent=10, cmin=10, cmax=40, crange=3.0, years=2, months=6, weeks=10,
+                  vb_n=20, vb_x=1.5, vs_x=2.0, eq_lb=60, eq_band=0.10)
+
+
+def _ps_pat(name, bias, text, status, level, ago, lines=(), labels=()):
+    p = _pat(name, bias, text, lines, labels=labels)
+    p.update(status=status, level=level, ago=ago)
+    return p
+
+
+def _ps_ui_name(pn):
+    q = pn.lower()
+    for key, ui in (("uptrend line", "Trendline (uptrend / downtrend line)"), ("downtrend line", "Trendline (uptrend / downtrend line)"),
+                    ("channel", "Parallel channel"), ("ascending triangle", "Ascending triangle"),
+                    ("descending triangle", "Descending triangle"), ("symmetrical", "Symmetrical triangle"),
+                    ("rising wedge", "Rising wedge"), ("falling wedge", "Falling wedge"), ("flag", "Flag & pole (bull / bear)"),
+                    ("v-shape", "V-shape recovery / inverted V"), ("inverted v", "V-shape recovery / inverted V"),
+                    ("rounding", "Rounding bottom / top"), ("cup", "Cup & handle"), ("double", "Double top / bottom"),
+                    ("head", "Head & shoulders / inverse")):
+        if key in q:
+            return ui
+    return None
+
+
+def _rt_scan(c, ly, side, i_from, max_age):
+    """Break-and-retest of a line. ly(i) = line level at bar i. side +1: resistance broken UP, -1: support broken DOWN.
+    First close beyond the line after i_from is the break; the retest is the first later bar that touches the line again.
+    A close back through the line afterwards = failed break (None).  -> (break bar, retest bar | None, state) or None."""
+    X, a = c.X, c.a
+    buf, tol = 0.15 * a, 0.35 * a
+    b = None
+    for i in range(max(i_from, -1) + 1, c.n):
+        y = ly(i)
+        if (side == 1 and X.c[i] > y + buf) or (side == -1 and X.c[i] < y - buf):
+            b = i
+            break
+    if b is None or c.last - b > max_age:
+        return None
+    r = None
+    for i in range(b + 1, c.n):
+        y = ly(i)
+        if side == 1:
+            if X.c[i] < y - buf:
+                return None
+            if r is None and X.l[i] <= y + tol:
+                r = i
+        else:
+            if X.c[i] > y + buf:
+                return None
+            if r is None and X.h[i] >= y - tol:
+                r = i
+    state = "retest done - holding" if (r is not None and r < c.last) else "retesting now" if r == c.last else "awaiting retest"
+    return b, r, state
+
+
+def _valid_line(c, pts, s, b, kind):
+    i0, i1 = pts[0][0], pts[-1][0]
+    y = s * np.arange(i0, i1 + 1) + b
+    cl = c.X.c[i0:i1 + 1]
+    return float(np.max(cl - y)) <= 0.3 * c.a if kind == "R" else float(np.max(y - cl)) <= 0.3 * c.a
+
+
+def _ps_trend_br(c):
+    out = []
+    for piv, sign in ((c.ls, 1), (c.hs, -1)):       # sign 1: rising support line (break = down) | -1: falling resistance line (break = up)
+        for cut in (0, 1, 2):
+            pv = piv[:len(piv) - cut]
+            if len(pv) < 2:
+                break
+            bl = _best_line(pv, c.tol, 3)           # a break only means something on a line with ≥ 3 touches
+            if not bl:
+                continue
+            s_, b_, pts = bl
+            span = pts[-1][0] - pts[0][0]
+            if span < 5 or sign * s_ * span < 0.75 * c.a or not _valid_line(c, pts, s_, b_, "S" if sign == 1 else "R"):
+                continue
+            side = -sign
+            res = _rt_scan(c, lambda i, s_=s_, b_=b_: s_ * i + b_, side, pts[-1][0], c.recent)
+            if res:
+                bk, rt, st_ = res
+                lvl = s_ * c.last + b_
+                nm = "Trendline breakout & retest" if side == 1 else "Trendline breakdown & retest"
+                txt = (f"{'Downtrend' if side == 1 else 'Uptrend'} line through {len(pts)} swing {'highs' if side == 1 else 'lows'} "
+                       f"{'broken upward' if side == 1 else 'broken downward'} {c.last - bk} candles ago - {st_}. Line now {fp(lvl)}.")
+                out.append(_ps_pat(nm, "bull" if side == 1 else "bear", txt, st_, lvl, c.last - bk,
+                                   [_ln(pts[0][0], s_ * pts[0][0] + b_, c.last, lvl)], [(bk, c.X.c[bk], "break")] + ([(rt, c.X.l[rt] if side == 1 else c.X.h[rt], "retest")] if rt is not None else [])))
+                break
+    return out
+
+
+def _ps_tri_br(c):
+    a = c.a
+    for ch in range(3):
+        for cl in range(3):
+            hs, ls = c.hs[:len(c.hs) - ch], c.ls[:len(c.ls) - cl]
+            if len(hs) < 2 or len(ls) < 2:
+                continue
+            bh, bl = _best_line(hs, c.tol), _best_line(ls, c.tol)
+            if not bh or not bl:
+                continue
+            sh, bh_, hp = bh
+            sl, bl_, lp = bl
+            i0, iend = min(hp[0][0], lp[0][0]), max(hp[-1][0], lp[-1][0])
+            span = iend - i0
+            if span < 12:
+                continue
+
+            def hv(i, sh=sh, bh_=bh_):
+                return sh * i + bh_
+
+            def lv(i, sl=sl, bl_=bl_):
+                return sl * i + bl_
+            w0, w1 = hv(i0) - lv(i0), hv(iend) - lv(iend)
+            if not (len(hp) + len(lp) >= 5 and w0 >= 1.5 * a and 0.05 * w0 < w1 < 0.75 * w0):
+                continue
+            if not (_valid_line(c, hp, sh, bh_, "R") and _valid_line(c, lp, sl, bl_, "S")):
+                continue
+            mh, ml = sh * span / a, sl * span / a
+            if abs(mh) <= 1 and ml >= 1.5:
+                kind = "Ascending triangle"
+            elif abs(ml) <= 1 and mh <= -1.5:
+                kind = "Descending triangle"
+            elif mh <= -1 and ml >= 1:
+                kind = "Symmetrical triangle"
+            else:
+                continue
+            cands = []
+            ru, rd = _rt_scan(c, hv, 1, iend, c.recent), _rt_scan(c, lv, -1, iend, c.recent)
+            if ru:
+                cands.append((ru[0], 1, ru, hv))
+            if rd:
+                cands.append((rd[0], -1, rd, lv))
+            if not cands:
+                continue
+            bk, side, (bk, rt, st_), fn = min(cands, key=lambda t: t[0])
+            lvl = fn(c.last)
+            nm = f"{kind} {'breakout' if side == 1 else 'breakdown'} & retest"
+            txt = (f"{kind}: {'upper' if side == 1 else 'lower'} line broken {c.last - bk} candles ago - {st_}. "
+                   f"Line now {fp(lvl)}; triangle {fp(lv(iend))} – {fp(hv(iend))} at its last touch.")
+            return [_ps_pat(nm, "bull" if side == 1 else "bear", txt, st_, lvl, c.last - bk,
+                            [_ln(i0, hv(i0), c.last, hv(c.last)), _ln(i0, lv(i0), c.last, lv(c.last))],
+                            [(bk, c.X.c[bk], "break")] + ([(rt, c.X.l[rt] if side == 1 else c.X.h[rt], "retest")] if rt is not None else []))]
+    return []
+
+
+def _box_end(c, e, minW, maxW, rmax):
+    """Longest window (minW..maxW bars) ending at bar e whose high-low range <= rmax x ATR(e) -> (start, high, low) | None."""
+    X = c.X
+    atr = X.atr(14)
+    a = float(atr[e]) if e < len(atr) and np.isfinite(atr[e]) and atr[e] > 0 else c.a
+    best, hmax, lmin = None, -np.inf, np.inf
+    for W in range(1, int(maxW) + 1):
+        s = e - W + 1
+        if s < 0:
+            break
+        hmax, lmin = max(hmax, X.h[s]), min(lmin, X.l[s])
+        if hmax - lmin > rmax * a:
+            break
+        if W >= minW:
+            best = (s, float(hmax), float(lmin))
+    return best
+
+
+def _ps_consol(c):
+    P = c.P
+    bx = _box_end(c, c.last, P["cmin"], P["cmax"], P["crange"])
+    if not bx:
+        return []
+    s, hi, lo = bx
+    W = c.last - s + 1
+    pos = (c.price - lo) / (hi - lo) if hi > lo else 0.5
+    txt = (f"Price has been consolidating for {W} candles in a {fp(lo)} – {fp(hi)} box ({(hi - lo) / c.a:.1f} ATR, {(hi / lo - 1) * 100:.1f}% wide); "
+           f"price sits at {pos * 100:.0f}% of the box. Breakout above {fp(hi)} / breakdown below {fp(lo)} is the trigger.")
+    return [_ps_pat("Under consolidation", "neutral", txt, f"In range for {W} bars", hi, 0,
+                    [_ln(s, hi, c.last, hi), _ln(s, lo, c.last, lo)], [(s, hi, f"box {W} bars")])]
+
+
+def _ps_consol_br(c):
+    P = c.P
+    for b in range(max(int(P["cmin"]) + 1, c.n - 1 - c.recent), c.n):
+        bx = _box_end(c, b - 1, P["cmin"], P["cmax"], P["crange"])
+        if not bx:
+            continue
+        s, hi, lo = bx
+        for side, lvl in ((1, hi), (-1, lo)):
+            if (side == 1 and c.X.c[b] > hi + 0.15 * c.a) or (side == -1 and c.X.c[b] < lo - 0.15 * c.a):
+                res = _rt_scan(c, lambda i, lvl=lvl: lvl, side, b - 1, c.recent)
+                if res:
+                    bk, rt, st_ = res
+                    nm = "Consolidation breakout & retest" if side == 1 else "Consolidation breakdown & retest"
+                    txt = (f"{b - s} candle box {fp(lo)} – {fp(hi)} {'broken upward' if side == 1 else 'broken downward'} {c.last - bk} candles ago - {st_}. "
+                           f"Retest level {fp(lvl)}.")
+                    return [_ps_pat(nm, "bull" if side == 1 else "bear", txt, st_, lvl, c.last - bk,
+                                    [_ln(s, hi, c.last, hi), _ln(s, lo, c.last, lo)],
+                                    [(bk, c.X.c[bk], "break")] + ([(rt, c.X.l[rt] if side == 1 else c.X.h[rt], "retest")] if rt is not None else []))]
+    return []
+
+
+def _is_inside(X, i):
+    return i >= 1 and X.h[i] < X.h[i - 1] and X.l[i] > X.l[i - 1]
+
+
+def _mother(X, i):
+    m = i - 1
+    while m >= 1 and _is_inside(X, m):
+        m -= 1
+    return m
+
+
+def _ps_inside(c):
+    X = c.X
+    i = c.last
+    if not _is_inside(X, i):
+        return []
+    m = _mother(X, i)
+    cnt = i - m
+    txt = (f"{'Inside bar' if cnt == 1 else f'{cnt} consecutive inside bars'} within the mother candle {fp(X.l[m])} – {fp(X.h[m])}. "
+           f"Close above {fp(X.h[m])} = bullish trigger, below {fp(X.l[m])} = bearish trigger.")
+    return [_ps_pat("Inside bar", "neutral", txt, "Inside bar on the latest candle", float(X.h[m]), 0,
+                    [_ln(m, X.h[m], c.last, X.h[m]), _ln(m, X.l[m], c.last, X.l[m])], [(m, X.h[m], "mother")])]
+
+
+def _ps_inside_br(c):
+    X = c.X
+    for i in range(c.n - 2, max(1, c.n - 3 - c.recent), -1):
+        if not _is_inside(X, i) or _is_inside(X, i - 1):
+            continue
+        m = _mother(X, i)
+        mh, ml = float(X.h[m]), float(X.l[m])
+        bk, side = None, 0
+        for j in range(i + 1, c.n):
+            if X.c[j] > mh + 0.1 * c.a:
+                bk, side = j, 1
+                break
+            if X.c[j] < ml - 0.1 * c.a:
+                bk, side = j, -1
+                break
+        if bk is None:
+            continue
+        lvl = mh if side == 1 else ml
+        res = _rt_scan(c, lambda k_, lvl=lvl: lvl, side, bk - 1, c.recent)
+        if res:
+            b2, rt, st_ = res
+            nm = "Inside bar breakout & retest" if side == 1 else "Inside bar breakdown & retest"
+            txt = (f"Inside bar inside the mother candle {fp(ml)} – {fp(mh)}, then {'broke above' if side == 1 else 'broke below'} it {c.last - b2} candles ago - {st_}. "
+                   f"Retest level {fp(lvl)}.")
+            return [_ps_pat(nm, "bull" if side == 1 else "bear", txt, st_, lvl, c.last - b2,
+                            [_ln(m, mh, c.last, mh), _ln(m, ml, c.last, ml)],
+                            [(i, X.h[i], "IB"), (b2, X.c[b2], "break")] + ([(rt, X.l[rt] if side == 1 else X.h[rt], "retest")] if rt is not None else []))]
+    return []
+
+
+def _ps_equal(c, kind):
+    piv, a, X = (c.hs if kind == "H" else c.ls), c.a, c.X
+    tol = min(0.25 * a, 0.003 * c.price)
+    found = None
+    for i2 in range(len(piv) - 1, 0, -1):
+        for i1 in range(i2 - 1, -1, -1):
+            if piv[i2][0] - piv[i1][0] >= 5 and abs(piv[i2][1] - piv[i1][1]) <= tol:
+                found = (i1, i2)
+                break
+        if found:
+            break
+    if not found:
+        return []
+    i1, i2 = found
+    lvl0 = (piv[i1][1] + piv[i2][1]) / 2
+    cl = [p_ for p_ in piv if abs(p_[1] - lvl0) <= tol]
+    lvl = float(np.mean([p_[1] for p_ in cl]))
+    last_i = cl[-1][0]
+    if abs(c.price - lvl) > 4 * a:
+        return []
+    sweep = None
+    for j in range(last_i + 1, c.n):
+        if kind == "H" and X.h[j] > lvl + 0.1 * a and X.c[j] < lvl:
+            sweep = j
+        if kind == "L" and X.l[j] < lvl - 0.1 * a and X.c[j] > lvl:
+            sweep = j
+    nm = "Equal highs" if kind == "H" else "Equal lows"
+    broke = (c.price > lvl + 0.2 * a) if kind == "H" else (c.price < lvl - 0.2 * a)
+    if sweep is not None and c.last - sweep <= c.recent:
+        st_, bias, ago = ("Liquidity sweep: wick above, closed back below" if kind == "H" else "Liquidity sweep: wick below, closed back above"), \
+                         ("bear" if kind == "H" else "bull"), c.last - sweep
+    elif broke:
+        st_, bias, ago = ("Broken: closed above" if kind == "H" else "Broken: closed below"), ("bull" if kind == "H" else "bear"), None
+    else:
+        st_, bias, ago = f"Intact - {abs(c.price - lvl) / a:.1f} ATR {'below' if kind == 'H' else 'above'}", "neutral", None
+    txt = (f"{len(cl)} swing {'highs' if kind == 'H' else 'lows'} at ≈ {fp(lvl)} (within {tol / c.price * 100:.2f}%). "
+           f"Resting {'buy' if kind == 'H' else 'sell'}-side liquidity sits {'above' if kind == 'H' else 'below'} - {st_}.")
+    return [_ps_pat(nm, bias, txt, st_, lvl, ago, [_ln(cl[0][0], lvl, c.last, lvl, dash="dash")],
+                    [(p_[0], p_[1], "=") for p_ in cl])]
+
+
+def _ps_equil(c):
+    P, X = c.P, c.X
+    w0 = max(0, c.n - int(P["eq_lb"]))
+    hi, lo = float(X.h[w0:].max()), float(X.l[w0:].min())
+    rng = hi - lo
+    if rng < 4 * c.a:
+        return []
+    eq = (hi + lo) / 2
+    if abs(c.price - eq) > P["eq_band"] * rng:
+        return []
+    zone = "premium (just above 50%)" if c.price >= eq else "discount (just below 50%)"
+    txt = (f"Dealing range {fp(lo)} – {fp(hi)} over the last {c.n - w0} candles; equilibrium (50%) = {fp(eq)}. Price {fp(c.price)} is at equilibrium, "
+           f"{zone}. Above 50% = premium (sell zone), below = discount (buy zone); a reaction here decides the next leg.")
+    return [_ps_pat("Equilibrium (50% of range)", "neutral", txt, "At 50% of range", eq, 0,
+                    [_ln(w0, hi, c.last, hi), _ln(w0, lo, c.last, lo), _ln(w0, eq, c.last, eq, dash="dash")], [(c.last, eq, "EQ 50%")])]
+
+
+def _ps_amd(c):
+    P, X = c.P, c.X
+    for m in range(c.n - 1, max(10, c.n - 2 - c.recent), -1):
+        bx = _box_end(c, m - 1, 8, P["cmax"], P["crange"])
+        if not bx:
+            continue
+        s, hi, lo = bx
+        atr = X.atr(14)
+        am = float(atr[m - 1]) if np.isfinite(atr[m - 1]) and atr[m - 1] > 0 else c.a
+        down = X.l[m] < lo - 0.25 * am and X.c[m] > lo
+        up = X.h[m] > hi + 0.25 * am and X.c[m] < hi
+        if down == up:
+            continue
+        bull = down
+        ext = float(X.l[m] if bull else X.h[m])
+        after = X.c[m + 1:]
+        if len(after) and ((bull and after.min() < ext) or ((not bull) and after.max() > ext)):
+            continue
+        mid, cl = (hi + lo) / 2, c.price
+        if (bull and cl > hi + 0.15 * c.a) or ((not bull) and cl < lo - 0.15 * c.a):
+            st_ = "Distribution: expansion " + ("above" if bull else "below") + " the range"
+        elif (bull and cl >= mid) or ((not bull) and cl <= mid):
+            st_ = "Distribution starting (past range mid)"
+        else:
+            st_ = "Manipulation done - awaiting distribution"
+        txt = (f"Accumulation: {m - s}-candle range {fp(lo)} – {fp(hi)}. Manipulation: {c.last - m} candles ago price swept {'below' if bull else 'above'} the range "
+               f"to {fp(ext)} and closed back inside (stop-run). {st_}.")
+        return [_ps_pat("AMD (accumulation → manipulation → distribution)", "bull" if bull else "bear", txt, st_, hi if bull else lo, c.last - m,
+                        [_ln(s, hi, c.last, hi), _ln(s, lo, c.last, lo)],
+                        [(s + (m - s) // 2, mid, "A"), (m, ext, "M"), (c.last, cl, "D")])]
+    return []
+
+
+def _ps_multi(c, label, days, up_name):
+    X = c.X
+    tt = np.asarray((X.t - X.t[0]) / pd.Timedelta(seconds=1), float)        # seconds since the first candle (unit-safe)
+    span = float(days) * 86400.0
+    for b in range(max(5, c.n - 1 - c.recent), c.n):
+        t0 = tt[b] - span
+        if tt[0] > t0 + 0.06 * span:
+            c.notes.append(f"{label}: needs {days / 365:.1f}y+ of history (only {(tt[b] - tt[0]) / 86400 / 365:.1f}y loaded)")
+            return []
+        s = int(np.searchsorted(tt, t0, side="left"))
+        if b - s < 5:
+            continue
+        hi, lo = float(X.h[s:b].max()), float(X.l[s:b].min())
+        for side, lvl in ((1, hi), (-1, lo)):
+            fresh = (X.c[b - 1] <= lvl) if side == 1 else (X.c[b - 1] >= lvl)
+            if fresh and ((side == 1 and X.c[b] > lvl) or (side == -1 and X.c[b] < lvl)):
+                if (side == 1 and c.price < lvl - 0.2 * c.a) or (side == -1 and c.price > lvl + 0.2 * c.a):
+                    continue        # failed: back through the level
+                nm = up_name.replace("breakout / breakdown", "breakout" if side == 1 else "breakdown")
+                txt = (f"Closed {'above the highest high' if side == 1 else 'below the lowest low'} of the previous {label} ({fp(lvl)}) "
+                       f"{c.last - b} candles ago; price now {fp(c.price)} ({(c.price / lvl - 1) * 100:+.1f}% from the level).")
+                return [_ps_pat(nm, "bull" if side == 1 else "bear", txt, f"{'Breakout' if side == 1 else 'Breakdown'} {c.last - b} bars ago", lvl, c.last - b,
+                                [_ln(s, lvl, c.last, lvl, dash="dash")], [(b, X.c[b], "break")])]
+    return []
+
+
+def _ps_volume(c):
+    X, P = c.X, c.P
+    if not np.nansum(X.v) > 0:
+        c.notes.append("no volume data (volume patterns skipped)")
+        return []
+    N = int(P["vb_n"])
+    out = []
+    if "Volume breakout" in c.sel:
+        for b in range(c.n - 1, max(N, c.n - 1 - c.recent) - 1, -1):
+            hi, lo, va = float(X.h[b - N:b].max()), float(X.l[b - N:b].min()), float(X.v[b - N:b].mean())
+            if va <= 0:
+                continue
+            for side, lvl in ((1, hi), (-1, lo)):
+                if ((side == 1 and X.c[b] > lvl) or (side == -1 and X.c[b] < lvl)) and X.v[b] >= P["vb_x"] * va:
+                    txt = (f"Closed {'above the ' + str(N) + '-bar high' if side == 1 else 'below the ' + str(N) + '-bar low'} {fp(lvl)} on {X.v[b] / va:.1f}× average volume, "
+                           f"{c.last - b} candles ago; price now {fp(c.price)}.")
+                    out.append(_ps_pat("Volume breakout" if side == 1 else "Volume breakdown", "bull" if side == 1 else "bear", txt,
+                                       f"{X.v[b] / va:.1f}× volume, {c.last - b} bars ago", lvl, c.last - b, [_ln(b - N, lvl, c.last, lvl, dash="dash")], [(b, X.c[b], f"{X.v[b] / va:.1f}×")]))
+                    break
+            if out:
+                break
+    if "Volume spike (n× average volume)" in c.sel:
+        for b in range(c.n - 1, max(N, c.n - 1 - c.recent) - 1, -1):
+            va = float(X.v[b - N:b].mean())
+            if va > 0 and X.v[b] >= P["vs_x"] * va:
+                bull = X.c[b] >= X.o[b]
+                txt = f"Volume {X.v[b] / va:.1f}× the {N}-bar average on a {'green' if bull else 'red'} candle {c.last - b} candles ago."
+                out.append(_ps_pat("Volume spike (n× average)", "bull" if bull else "bear", txt, f"{X.v[b] / va:.1f}× volume, {c.last - b} bars ago",
+                                   None, c.last - b, [], [(b, X.h[b], f"{X.v[b] / va:.1f}×")]))
+                break
+    return out
+
+
+def ps_scan(X, sel, P, notes=None):
+    """All selected patterns for one instrument (current market state) -> list of pattern dicts."""
+    sel = list(sel)
+    out = []
+    ex = {PS_EXISTING[s_] for s_ in sel if s_ in PS_EXISTING}
+    if ex and X.n >= 30:
+        for p in detect_patterns(X, int(P["k"]), int(P["lookback"]), float(P["tol"]), ex, False):
+            ui = _ps_ui_name(p["name"])
+            if ui in sel:
+                tx = p["text"]
+                trig = any(w_ in tx for w_ in ("**broken**", "**Neckline broken**", "price is above the rim", "breakout above", "breakdown below"))
+                p.update(status="Triggered" if trig else "Forming", level=None, ago=None, ui=ui)
+                out.append(p)
+    if X.n >= 30:
+        c = _PC(X, int(P["k"]), int(P["lookback"]), float(P["tol"]), True)
+        c.recent, c.P, c.notes, c.sel = int(P["recent"]), P, [], set(sel)
+        jobs = [("Triangle breakout / breakdown & retest", lambda: _ps_tri_br(c)),
+                ("Trendline breakout / breakdown & retest", lambda: _ps_trend_br(c)),
+                ("Equal highs", lambda: _ps_equal(c, "H")), ("Equal lows", lambda: _ps_equal(c, "L")),
+                ("Equilibrium (50% of range)", lambda: _ps_equil(c)), ("Inside bar", lambda: _ps_inside(c)),
+                ("Inside bar breakout / breakdown & retest", lambda: _ps_inside_br(c)),
+                ("AMD (accumulation → manipulation → distribution)", lambda: _ps_amd(c)),
+                ("Under consolidation", lambda: _ps_consol(c)),
+                ("Consolidation breakout / breakdown & retest", lambda: _ps_consol_br(c)),
+                ("Multi-year breakout / breakdown", lambda: _ps_multi(c, f"{P['years']}-year", P["years"] * 365, "Multi-year breakout / breakdown")),
+                ("Multi-month breakout / breakdown", lambda: _ps_multi(c, f"{P['months']}-month", P["months"] * 30.4, "Multi-month breakout / breakdown")),
+                ("Multi-week breakout / breakdown", lambda: _ps_multi(c, f"{P['weeks']}-week", P["weeks"] * 7, "Multi-week breakout / breakdown"))]
+        for nm, fn in jobs:
+            if nm in sel:
+                try:
+                    for p in fn():
+                        p["ui"] = nm
+                        out.append(p)
+                except Exception as e:  # noqa
+                    c.notes.append(f"{nm}: {type(e).__name__}")
+        if {"Volume breakout", "Volume spike (n× average volume)"} & set(sel):
+            try:
+                for p in _ps_volume(c):
+                    p["ui"] = "Volume breakout" if p["name"].startswith("Volume break") else "Volume spike (n× average volume)"
+                    out.append(p)
+            except Exception as e:  # noqa
+                c.notes.append(f"volume: {type(e).__name__}")
+        if notes is not None:
+            notes += list(dict.fromkeys(c.notes))
+    return out
+
+
+def ps_rows(sym, df, tf, pats):
+    rows = []
+    last = float(df["close"].iloc[-1])
+    for p in pats:
+        lvl, ago = p.get("level"), p.get("ago")
+        when = ""
+        if ago is not None:
+            ts = fmt_ts(df.index[len(df) - 1 - int(ago)])
+            when = ts[:10] if TF_MIN.get(tf, 0) >= 1440 else ts[5:16]
+        rows.append({"Ticker": sym, "Pattern": p["name"], "Bias": {"bull": "Bullish", "bear": "Bearish"}.get(p["bias"], "Neutral"),
+                     "Status": p.get("status", ""), "Key level": round(float(lvl), 2) if lvl is not None else None, "Close": round(last, 2),
+                     "Close vs level %": round((last / lvl - 1) * 100, 2) if lvl else None,
+                     "Bars ago": int(ago) if ago is not None else None, "Event date (IST)": when,
+                     "Details": p["text"].replace("**", ""), "_p": p})
+    return rows
+
+
+def ps_scan_all(cfg, syms, tf, per, sel, P):
+    rows, data, errs, notes = [], {}, [], []
+    prog = st.progress(0.0)
+    for i, sym in enumerate(syms):
+        prog.progress((i + 1) / len(syms), text=f"{sym} ({i + 1}/{len(syms)})")
+        try:
+            df, _, _, msg = load_for(cfg, sym, tf, per)
+        except Exception as e:  # noqa
+            df, msg = None, f"{type(e).__name__}: {e}"
+        if df is None:
+            errs.append(f"{sym}: {msg}")
+            continue
+        nt = []
+        try:
+            X = Ctx(df, tf, int(P["k"]))
+            pats = ps_scan(X, sel, P, nt)
+        except Exception as e:  # noqa
+            errs.append(f"{sym}: {type(e).__name__}: {e}")
+            continue
+        data[sym] = df
+        notes += [f"{sym}: {t_}" for t_ in nt]
+        rows += ps_rows(sym, df, tf, pats)
+    prog.empty()
+    return rows, data, errs, notes
+
+
+def tab_patterns(cfg):
+    st.subheader("📐 Chart-pattern screener")
+    st.caption("Scans many tickers for classical, price-action and SMC patterns on the **current** market state and plots the matches. "
+               "Defaults: 1d candles, 5 years. Patterns come from confirmed swing pivots (strength = bars each side), so a pattern appears a few candles after it forms.")
+    u1, u2 = st.columns([2, 2])
+    uni = u1.selectbox("Universe", ["Ticker list (dropdown / custom / ratios)", "All F&O stocks"] + list(SCV_INDEX_FILES), key="ps_uni",
+                       help="Index universes are downloaded from niftyindices.com (cached 24 h).")
+    fno = u2.checkbox("Only F&O stocks", value=False, key="ps_fno")
+    picked = []
+    if uni.startswith("Ticker list"):
+        picked = ticker_multi("ps", default=[], custom_default="RELIANCE.NS, TCS.NS, HDFCBANK.NS", title="Stocks / tickers")
+        syms, un = list(dict.fromkeys(picked)), []
+    else:
+        syms, un = scv_universe(uni, [], fno)
+    for nt in un:
+        st.caption(f"ℹ️ {nt}")
+    a = st.columns(5)
+    tf = w_sel("Timeframe", "ps_tf", TF_LIST, "1d", box=a[0])
+    per = w_sel("Period", "ps_per", TF_PERIODS[tf], "5y" if "5y" in TF_PERIODS[tf] else TF_DEFAULT_PERIOD[tf], box=a[1])
+    k = w_num("Swing strength (bars each side)", "ps_k", PS_DEFAULT["k"], box=a[2], min_value=1)
+    lb = w_num("Pattern look-back (candles)", "ps_lb", PS_DEFAULT["lookback"], box=a[3], min_value=30, step=10)
+    rec = w_num("Recent window for breakouts / retests (candles)", "ps_rec", PS_DEFAULT["recent"], box=a[4], min_value=1)
+    pats_sel = st.multiselect("Patterns to screen", PS_ALL, default=PS_ALL, key="ps_sel")
+    with st.expander("Pattern settings"):
+        b = st.columns(4)
+        tol = w_num("Line-fit tolerance (× ATR)", "ps_tol", PS_DEFAULT["tol"], box=b[0], min_value=0.05, step=0.05)
+        cmin = w_num("Consolidation: min candles", "ps_cmin", PS_DEFAULT["cmin"], box=b[1], min_value=4)
+        cmax = w_num("Consolidation: max candles", "ps_cmax", PS_DEFAULT["cmax"], box=b[2], min_value=6)
+        crg = w_num("Consolidation: max box height (× ATR)", "ps_crg", PS_DEFAULT["crange"], box=b[3], min_value=0.5, step=0.25)
+        c_ = st.columns(4)
+        yrs = w_num("Multi-year: years of highs / lows", "ps_years", PS_DEFAULT["years"], box=c_[0], min_value=1)
+        mos = w_num("Multi-month: months", "ps_months", PS_DEFAULT["months"], box=c_[1], min_value=1)
+        wks = w_num("Multi-week: weeks", "ps_weeks", PS_DEFAULT["weeks"], box=c_[2], min_value=1)
+        eqb = w_num("Equilibrium: band around 50% (fraction of range)", "ps_eqb", PS_DEFAULT["eq_band"], box=c_[3], min_value=0.01, step=0.01)
+        d_ = st.columns(4)
+        vbn = w_num("Volume: average / breakout look-back (candles)", "ps_vbn", PS_DEFAULT["vb_n"], box=d_[0], min_value=3)
+        vbx = w_num("Volume breakout: volume ≥ n × average", "ps_vbx", PS_DEFAULT["vb_x"], box=d_[1], min_value=0.5, step=0.1)
+        vsx = w_num("Volume spike: volume ≥ n × average", "ps_vsx", PS_DEFAULT["vs_x"], box=d_[2], min_value=0.5, step=0.1)
+        eql = w_num("Equilibrium: dealing-range look-back (candles)", "ps_eql", PS_DEFAULT["eq_lb"], box=d_[3], min_value=10)
+    P = dict(PS_DEFAULT, k=int(k), lookback=int(lb), tol=float(tol), recent=int(rec), cmin=int(cmin), cmax=int(cmax), crange=float(crg),
+             years=int(yrs), months=int(mos), weeks=int(wks), vb_n=int(vbn), vb_x=float(vbx), vs_x=float(vsx), eq_lb=int(eql), eq_band=float(eqb))
+    st.caption(f"{len(syms)} symbols → about {len(syms) * REQUEST_DELAY:.0f}s minimum (0.3 s between data requests).")
+    if st.button("🔎 Scan patterns", type="primary", key="ps_run", disabled=not (syms and pats_sel)):
+        with st.spinner("Fetching candles and detecting patterns…"):
+            rows, data, errs, notes = ps_scan_all(cfg, syms, tf, per, pats_sel, P)
+        st.session_state["ps_res"] = {"rows": rows, "data": data, "errs": errs, "notes": notes, "tf": tf, "per": per, "P": P,
+                                      "n": len(syms), "ts": datetime.now().strftime("%H:%M:%S")}
+    R = st.session_state.get("ps_res")
+    if not R:
+        return
+    rows = R["rows"]
+    st.markdown(f"**{len(rows)} pattern hits on {len({r_['Ticker'] for r_ in rows})} of {R['n']} tickers** · {R['tf']} / {R['per']} · {R['ts']}")
+    f1, f2, f3 = st.columns([2, 2, 1])
+    bias_f = f1.multiselect("Bias", ["Bullish", "Bearish", "Neutral"], default=["Bullish", "Bearish", "Neutral"], key="ps_bias")
+    pat_f = f2.multiselect("Pattern", sorted({r_["Pattern"] for r_ in rows}), default=[], key="ps_patf", help="Empty = all patterns")
+    nch = int(f3.number_input("Charts to draw", min_value=0, value=6, step=1, key="ps_nch"))
+    view = [r_ for r_ in rows if r_["Bias"] in bias_f and (not pat_f or r_["Pattern"] in pat_f)]
+    if view:
+        tbl = pd.DataFrame([{k_: v_ for k_, v_ in r_.items() if k_ != "_p"} for r_ in view])
+        st.dataframe(tbl, hide_index=True, **STRETCH)
+        downloads(tbl, "chart_pattern_scan", "ps_dl")
+        pick = st.selectbox("Apply a ticker to the sidebar", list(dict.fromkeys(tbl["Ticker"])), key="ps_pick")
+        st.button("⬅ Apply to sidebar", on_click=cb_apply, args=(pick, R["tf"], R["per"]), key="ps_apply")
+    else:
+        st.info("No pattern matches the current filters." if rows else "None of the selected patterns is active right now.")
+    for n_, r_ in enumerate(view[:nch]):
+        df = R["data"][r_["Ticker"]]
+        X = Ctx(df, R["tf"], int(R["P"]["k"]))
+        st.markdown(f"##### {PAT_ICON.get(r_['_p']['bias'], '🟣')} {r_['Ticker']} - {r_['Pattern']} · {r_['Status']}")
+        st.caption(r_["Details"])
+        fg = ca_figure(df, X, 0, {}, f"{r_['Ticker']} ({R['tf']}) - {r_['Pattern']}", r_["Ticker"], R["tf"],
+                       show_bars=max(120, int(R["P"]["lookback"])), height=520, patterns=[r_["_p"]])
+        st.plotly_chart(fg, key=f"ps_ch_{n_}_{slug(r_['Ticker'])}", **STRETCH)
+    if R["errs"]:
+        with st.expander(f"{len(R['errs'])} tickers could not be loaded"):
+            st.write("\n".join(R["errs"][:60]))
+    if R["notes"]:
+        with st.expander(f"{len(R['notes'])} notes"):
+            st.write("\n".join(R["notes"][:60]))
+    st.caption("Rule-based detection from swing pivots - an aid for finding charts to inspect, not a signal or investment advice. "
+               "Breakout & retest = first close beyond the line, then a later touch of that line that does not close back through it.")
+
+
 def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
@@ -7873,9 +8519,9 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
-                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns"])
+                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns"])
     with t1:
         tab_backtest(cfg)
     with t2:
@@ -7900,6 +8546,8 @@ def main():
         tab_zerohero(cfg)
     with t12:
         tab_currency(cfg)
+    with t13:
+        tab_patterns(cfg)
 
 
 main()
