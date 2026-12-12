@@ -3,7 +3,7 @@
 ALGO TRADING PLATFORM  -  single-file, multi-user Streamlit app
 ================================================================
 Run:   streamlit run algo_trading_platform.py
-Deps:  pip install streamlit pandas numpy yfinance plotly requests openpyxl
+Deps:  pip install streamlit pandas numpy yfinance plotly requests openpyxl python-docx matplotlib
        (NO talib / pandas-ta / ta: every indicator is hand-written below)
 
 MULTI-USER DESIGN
@@ -2750,7 +2750,7 @@ def returns_section(tr, key, title="📈 Returns"):
     fg.add_trace(go.Scatter(x=t.iloc[:, 0], y=t["Compounded return %"], name="Compounded %", line=dict(color="#4fc3f7", width=2)), secondary_y=True)
     fg.update_layout(template="plotly_dark", height=320, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.12),
                      xaxis=dict(type="category"))
-    st.plotly_chart(brighten(fg), key=f"{key}_retfig", **STRETCH)
+    plot(brighten(fg), f"{key}_retfig")
     st.dataframe(t, hide_index=True, **STRETCH)
     downloads(t, f"returns_{f.lower()}", f"{key}_ret")
 
@@ -3620,6 +3620,7 @@ def render_sidebar():
             st.session_state["_dhan_cfg_preview"] = {"segment": dseg, "sym": sym}
 
         st.subheader("Sound alerts")
+        w_chk("✏️ Drawing tools on all charts (lines, zones, Fibonacci, text …)", "sb_draw_all", False)
         w_chk("🔔 Play a sound when a trigger / level is reached", "sb_sound", False)
         if st.session_state.get("sb_sound"):
             st.caption("Beeps + a pop-up for: live entry / SL / target / exit, Zero Hero entries & exits, new short-covering hits and the price levels you "
@@ -3826,7 +3827,7 @@ def run_backtest(cfg):
             m = d.index >= t0
             ex[key] = (nm, d[m], {"EMA 9": Xe.ema(9)[m], "EMA 21": Xe.ema(21)[m]})
     return {"df": df.iloc[start:], "ov": ov, "tr": tr, "m": compute_metrics(tr), "warn": X.warn, "msg": msg,
-            "extras": ex, "cfg": cfg, "bars": len(df) - start, "warm": start}
+            "extras": ex, "cfg": cfg, "bars": len(df) - start, "warm": start, "full": (df, start)}
 
 
 # ----------------------------------------------------------------------------
@@ -3878,9 +3879,9 @@ def bt_excursions(X, sig, start, hold=40):
     return np.array(out, float).reshape(-1, 2)
 
 
-def bt_optimize(cfg, P, prog):
+def bt_optimize(cfg, P, prog, pre=None):
     import itertools
-    df, _ex, start, msg = load_for(cfg)
+    df, _ex, start, msg = (pre[0], None, pre[1], "") if pre else load_for(cfg)
     if df is None:
         return {"error": msg}
     X = Ctx(df, cfg["tf"], cfg["swing_k"])
@@ -4043,6 +4044,270 @@ def bt_optimizer_ui(cfg):
                    "Costs, quantity and filters from the sidebar are included; slippage is not.")
 
 
+
+# ----------------------------------------------------------------------------
+# Backtesting tab: inspect the finished back-test, find the SL / target flaws, recommend and apply better ones
+# ----------------------------------------------------------------------------
+def bt_diagnose(r, W=20):
+    import bisect
+    cfg = copy.deepcopy(r["cfg"])
+    df, start = r["full"]
+    X = Ctx(df, cfg["tf"], cfg["swing_k"])
+    n = X.n
+    labs = [fmt_ts(t) for t in X.t]
+    tr = r["tr"].reset_index(drop=True)
+    i0s = [min(bisect.bisect_left(labs, str(t)), n - 1) for t in tr["Entry Time (IST)"]]
+    rows = []
+    for j, t in tr.iterrows():
+        sg = 1 if str(t["Side"]).upper().startswith("L") else -1
+        e, x = float(t["Entry Price"]), float(t["Exit Price"])
+        i0 = i0s[j]
+        i1 = min(max(bisect.bisect_left(labs, str(t["Exit Time (IST)"])), i0), n - 1)
+        hh, ll = X.h[i0:i1 + 1], X.l[i0:i1 + 1]
+        fav = (hh.max() - e) if sg == 1 else (e - ll.min())
+        adv = (e - ll.min()) if sg == 1 else (hh.max() - e)
+        mfe, mae = max(float(fav), 0.0), max(float(adv), 0.0)
+        nxt = next((i0s[q] for q in range(j + 1, len(i0s)) if i0s[q] > i1), n)
+        j1 = min(n, i1 + 1 + W, nxt)
+        if j1 > i1 + 1:
+            ph, pl = X.h[i1 + 1:j1], X.l[i1 + 1:j1]
+            pfav = float((ph.max() - e) if sg == 1 else (e - pl.min()))      # best price after the exit, measured from the entry
+            padv_x = float((x - pl.min()) if sg == 1 else (ph.max() - x))      # further adverse move after the exit
+        else:
+            pfav, padv_x = 0.0, 0.0
+        sl_p, tg_p = t.get("SL Price"), t.get("Target Price")
+        sl_d = abs(e - float(sl_p)) if pd.notna(sl_p) else np.nan
+        tg_d = abs(float(tg_p) - e) if pd.notna(tg_p) else np.nan
+        pts = float(t["Points"])
+        rows.append({"#": j + 1, "Entry": str(t["Entry Time (IST)"])[:16], "Side": "LONG" if sg == 1 else "SHORT", "Entry price": e, "Exit price": x,
+                     "Exit reason": t["Exit Reason"], "Points": pts, "Net PnL": float(t["Net PnL"]), "SL distance": sl_d, "Target distance": tg_d,
+                     "Max adverse (MAE)": mae, "Max favourable (MFE)": mfe, "Best after exit (from entry)": max(pfav, 0.0),
+                     "Bars held": i1 - i0 + 1, "_sg": sg, "_pfav": pfav, "_padv": padv_x})
+    d = pd.DataFrame(rows)
+    out = {"trades": d, "W": W, "findings": [], "recs": [], "sym": cfg["sym"], "tf": cfg["tf"], "qty": float(cfg["qty"])}
+    if d.empty:
+        return out
+    sl_med = float(np.nanmedian(d["SL distance"])) if d["SL distance"].notna().any() else np.nan
+    tg_med = float(np.nanmedian(d["Target distance"])) if d["Target distance"].notna().any() else np.nan
+    a_ = X.atr(14)[start:]
+    atr = float(np.nanmedian(a_)) if np.isfinite(a_).any() else float(np.nanmedian(X.h - X.l))
+    ref_t = tg_med if np.isfinite(tg_med) else (2 * sl_med if np.isfinite(sl_med) else 2 * atr)
+    rs = d["Exit reason"].astype(str).str.lower()
+    is_sl, is_tg = rs.str.contains("sl|stop"), rs.str.contains("target")
+    win, loss = d["Points"] > 0, d["Points"] <= 0
+    N = len(d)
+    F = out["findings"]
+    out["stats"] = {"Trades": N, "Winners": int(win.sum()), "Losers": int(loss.sum()), "SL exits": int(is_sl.sum()), "Target exits": int(is_tg.sum()),
+                    "Median SL distance": sl_med, "Median target distance": tg_med, "ATR(14) median": atr}
+    # 1 stop-outs that later reached the target distance
+    sl_rows = d[is_sl]
+    if len(sl_rows):
+        rec = sl_rows[sl_rows["Best after exit (from entry)"] >= ref_t]
+        pc = 100 * len(rec) / len(sl_rows)
+        if pc >= 20:
+            F.append(("warn", f"**{len(rec)} of {len(sl_rows)} stop-outs ({pc:.0f}%)** were followed, within {W} candles, by a move to the target distance "
+                              f"({ref_t:.4g} pts) from the entry - the stop is probably **too tight / inside the noise** for these trades."))
+        else:
+            F.append(("ok", f"Only {len(rec)} of {len(sl_rows)} stop-outs ({pc:.0f}%) recovered to the target distance afterwards - the stops are mostly doing their job."))
+    # 2 winners' heat vs SL
+    if win.any():
+        w_mae = d.loc[win, "Max adverse (MAE)"]
+        p80 = float(np.percentile(w_mae, 80))
+        out["win_mae80"] = p80
+        if np.isfinite(sl_med):
+            if p80 < 0.6 * sl_med:
+                F.append(("warn", f"80% of the winning trades never went more than **{p80:.4g} pts** against you, but the median SL is **{sl_med:.4g} pts** - "
+                                  f"the stop is **wider than the winners need**; every loser costs more than necessary."))
+            elif p80 > sl_med:
+                F.append(("warn", f"80% of winners dipped up to **{p80:.4g} pts** against you, beyond the median SL ({sl_med:.4g}) - some eventual winners are stopped on the way."))
+            else:
+                F.append(("ok", f"80% of winners dipped no more than {p80:.4g} pts, inside the median SL ({sl_med:.4g}) - the SL width is consistent with the winners."))
+    # 3 losers that were in profit first
+    if loss.any():
+        l = d[loss]
+        half = 0.5 * ref_t
+        gb = l[l["Max favourable (MFE)"] >= half]
+        pc = 100 * len(gb) / len(l)
+        out["gave_back"] = pc
+        if pc >= 25:
+            F.append(("warn", f"**{len(gb)} of {len(l)} losing trades ({pc:.0f}%)** had run at least half-way to the target ({half:.4g} pts) before reversing into a loss - "
+                              f"a **break-even / trailing stop (or a nearer target)** would have saved them."))
+        else:
+            F.append(("ok", f"Only {pc:.0f}% of losers had been half-way to the target first - not much profit is given back."))
+    # 4 targets hit but price kept running
+    tg_rows = d[is_tg]
+    if len(tg_rows):
+        ran = tg_rows[tg_rows["Best after exit (from entry)"] - tg_rows["Points"] >= 0.5 * tg_rows["Points"].clip(lower=1e-9)]
+        pc = 100 * len(ran) / len(tg_rows)
+        extra = float(np.median(tg_rows["Best after exit (from entry)"] - tg_rows["Points"]))
+        out["tg_extra"] = extra
+        if pc >= 35:
+            F.append(("warn", f"After **{len(ran)} of {len(tg_rows)} target exits ({pc:.0f}%)** price went at least another 50% of the gain further (median extra run "
+                              f"{extra:.4g} pts) - the target may be **too close**, or a trailing target would capture more."))
+        else:
+            F.append(("ok", f"Targets were mostly well placed: only {pc:.0f}% of target exits were followed by a big further run."))
+    # 5 targets never reached
+    if win.any() or loss.any():
+        mf = d["Max favourable (MFE)"]
+        reach = float((mf >= ref_t).mean()) * 100
+        out["reach"] = reach
+        if reach < 35 and np.isfinite(tg_med):
+            F.append(("warn", f"Only **{reach:.0f}%** of trades ever reached the target distance ({ref_t:.4g} pts) - a **nearer target** would be hit more often."))
+    ex = d["Exit reason"].value_counts()
+    F.append(("info", "Exit reasons: " + ", ".join(f"{k} {v}" for k, v in ex.items())))
+    # ---- recommendations --------------------------------------------------------------------------------
+    sig, info, gap, px = build_signals(X, cfg, start)
+    base_m = compute_metrics(pd.DataFrame(simulate(X, sig, start, cfg, px)))
+    out["base"] = base_m
+    mae_all, mfe_all = d["Max adverse (MAE)"].to_numpy(), d["Max favourable (MFE)"].to_numpy()
+
+    def trial(sl, tg, name, why):
+        c2 = {**cfg, "sl_mode": "Custom points", "sl_pts": sig4(sl), "tg_mode": "Custom points", "tg_pts": sig4(tg)}
+        m = compute_metrics(pd.DataFrame(simulate(X, sig, start, c2, px)))
+        return {"Name": name, "SL type": "Custom points", "SL param": f"{sig4(sl):g}", "Target type": "Custom points", "Target param": f"{sig4(tg):g}",
+                "Trades": m["Total trades"], "Accuracy %": m["Accuracy %"], "Net PnL": m["PnL after charges"], "Profit factor": m["Profit factor"],
+                "Max DD": m["Max drawdown"], "Expectancy": m["Expectancy"], "Why": why,
+                "_ov": {"sb_sl_mode": "Custom points", "sb_sl_pts": float(sig4(sl)), "sb_tg_mode": "Custom points", "sb_tg_pts": float(sig4(tg))}}
+    cands = []
+    if win.any():
+        w_mae = d.loc[win, "Max adverse (MAE)"].to_numpy()
+        sl_a = max(float(np.percentile(w_mae, 80)) * 1.1, 0.25 * atr)
+    else:
+        sl_a = max(float(np.percentile(mae_all, 60)), 0.5 * atr)
+    tg_a = max(float(np.percentile(mfe_all, 50)), 0.5 * atr)
+    cands.append(("Data-driven: SL covers 80% of winners' dips, target = median favourable run", sl_a, tg_a,
+                  "SL = 80th percentile of the winners' adverse excursion × 1.1; target = median MFE of all trades."))
+    cands.append(("Tighter risk, 1:2", sl_a, 2 * sl_a, "Same SL, target fixed at twice the risk."))
+    for mu in (0.75, 1.0, 1.5):
+        for rr in (1.0, 1.5, 2.0, 3.0):
+            cands.append((f"ATR {mu:g}× SL, 1:{rr:g}", mu * atr, mu * atr * rr, "ATR multiples."))
+    for pc_ in (60, 75, 90):
+        for tp_ in (30, 50, 70):
+            cands.append((f"MAE p{pc_} / MFE p{tp_}", float(np.percentile(mae_all, pc_)) or 0.5 * atr, float(np.percentile(mfe_all, tp_)) or atr,
+                          "Percentiles of the trades' own adverse / favourable excursions."))
+    seen, trials = set(), []
+    for nm, sl_, tg_, why in cands:
+        if sl_ <= 0 or tg_ <= 0 or (sig4(sl_), sig4(tg_)) in seen:
+            continue
+        seen.add((sig4(sl_), sig4(tg_)))
+        try:
+            trials.append(trial(sl_, tg_, nm, why))
+        except Exception:  # noqa
+            continue
+    trials = [t for t in trials if t["Trades"] >= max(3, int(0.5 * base_m["Total trades"]))]
+    trials.sort(key=lambda t: -t["Net PnL"])
+    out["recs"] = trials[:6]
+    out["atr"] = atr
+    return out
+
+
+def apply_bt_rec(i):
+    D = st.session_state.get("bt_diag") or {}
+    rows = D.get("recs") or []
+    if i >= len(rows):
+        return
+    r = rows[i]
+    for k, v in r["_ov"].items():
+        st.session_state[k] = v
+    st.session_state["_applied_msg"] = (f"Applied to sidebar: SL {r['SL type']} {r['SL param']} / Target {r['Target type']} {r['Target param']} "
+                                        f"({r['Name']}). Run the backtest again to confirm.")
+
+
+def apply_bt_diag_opt():
+    D = st.session_state.get("bt_diag") or {}
+    b = D.get("opt_best")
+    if not b:
+        return
+    for k, v in b["_ov"].items():
+        st.session_state[k] = v
+    st.session_state["_applied_msg"] = (f"Applied to sidebar: SL {b['SL type']} {b['SL param']} / Target {b['Target type']} {b['Target param']} "
+                                        f"(optimiser best). Run the backtest again to confirm.")
+
+
+def bt_diagnosis_ui(r):
+    c = r["cfg"]
+    if c["strategy"] == STRADDLE or "full" not in r:
+        return
+    with st.expander("🩺 Inspect this back-test: SL / target flaws and what would have made it better"):
+        st.caption("Replays every trade on the candles (OHLC): how far price went against you (MAE) and for you (MFE) while the position was open, and what it did "
+                   f"in the next candles after the exit. From that it lists the flaws of the current SL / target, tests better settings on the same signals and lets "
+                   "you apply them to the sidebar.")
+        a = st.columns(3)
+        W = int(a[0].number_input("Look at this many candles after each exit", min_value=3, value=20, step=1, key="bd_w"))
+        with_opt = a[1].checkbox("Also run the full SL × target search (slower)", value=False, key="bd_opt")
+        if st.button("🔍 Diagnose", type="primary", key="bd_run"):
+            with st.spinner("Replaying trades on the candles…"):
+                D = bt_diagnose(r, W)
+                if with_opt:
+                    prog = st.progress(0.0, text="Searching SL × target combinations…")
+                    P = dict(obj="Net PnL", min_tr=max(5, int(0.5 * len(r["tr"]))), oos=30, hold=40, sl_types=BT_SL_DEFAULT, tg_types=BT_TG_DEFAULT,
+                             pair_cap=12, max_combos=300, budget=60, top=5)
+                    o = bt_optimize(copy.deepcopy(c), P, prog, pre=r["full"])
+                    prog.empty()
+                    if o.get("rows"):
+                        ok = [x for x in o["rows"] if str(x.get("Out-of-sample", "")).startswith("✅")]
+                        D["opt_best"] = (ok or o["rows"])[0]
+                        D["opt_oos"] = bool(ok)
+                st.session_state["bt_diag"] = D
+        D = st.session_state.get("bt_diag")
+        if not D:
+            return
+        if D["trades"].empty:
+            st.info("No trades to inspect.")
+            return
+        S = D["stats"]
+        m = st.columns(6)
+        for cc_, (k_, v_) in zip(m, [("Trades", S["Trades"]), ("Winners", S["Winners"]), ("Losers", S["Losers"]), ("SL exits", S["SL exits"]),
+                                     ("Target exits", S["Target exits"]), ("ATR(14)", f"{S['ATR(14) median']:.4g}")]):
+            cc_.metric(k_, v_)
+        st.markdown("##### What is wrong / right with the current SL and target")
+        icon = {"warn": "⚠️", "ok": "✅", "info": "ℹ️"}
+        for kind, txt in D["findings"]:
+            st.markdown(f"- {icon[kind]} {txt}")
+        st.markdown("##### Recommended SL / target (tested on the same signals)")
+        b = D["base"]
+        base_row = {"Name": "Current sidebar setting", "SL type": c["sl_mode"], "SL param": "", "Target type": c["tg_mode"], "Target param": "",
+                    "Trades": b["Total trades"], "Accuracy %": b["Accuracy %"], "Net PnL": b["PnL after charges"], "Profit factor": b["Profit factor"],
+                    "Max DD": b["Max drawdown"], "Expectancy": b["Expectancy"], "Why": "baseline"}
+        tbl = pd.DataFrame([base_row] + [{k_: v_ for k_, v_ in x.items() if k_ != "_ov"} for x in D["recs"]])
+        st.dataframe(style_pnl(tbl, ["Net PnL", "Expectancy"]), hide_index=True, **STRETCH)
+        if D["recs"]:
+            best = D["recs"][0]
+            gain = best["Net PnL"] - b["PnL after charges"]
+            st.markdown(f"**Best simple setting: SL {best['SL param']} pts / target {best['Target param']} pts** ({best['Name']}) → net P&L "
+                        f"**{best['Net PnL']:,.0f}** vs **{b['PnL after charges']:,.0f}** now ({gain:+,.0f}); accuracy **{best['Accuracy %']:.1f}%** vs {b['Accuracy %']:.1f}%.")
+            st.caption("Optimised on the same candles it is shown on (in-sample). Use the hold-out search below, or re-run on another period, before trusting it.")
+            lab = {i_: f"{x['Name']} - SL {x['SL param']} / T {x['Target param']} (net {x['Net PnL']:,.0f})" for i_, x in enumerate(D["recs"])}
+            p1, p2 = st.columns([3, 1])
+            pk = p1.selectbox("Apply to sidebar", list(lab), format_func=lambda i_: lab[i_], key="bd_pick")
+            p2.button("⬅ Apply to sidebar", on_click=apply_bt_rec, args=(int(pk),), key="bd_apply")
+        else:
+            st.info("No simple setting beat the minimum-trades rule - widen the period.")
+        ob = D.get("opt_best")
+        if ob:
+            st.markdown(f"**Full search best{' (also profitable on held-out candles ✅)' if D.get('opt_oos') else ' (⚠ not confirmed on held-out candles)'}:** "
+                        f"SL {ob['SL type']} {ob['SL param']} / Target {ob['Target type']} {ob['Target param']} → net P&L **{ob['Net PnL']:,.0f}**, "
+                        f"accuracy **{ob['Accuracy %']:.1f}%**, profit factor {ob['Profit factor']}")
+            st.button("⬅ Apply full-search best to sidebar", on_click=apply_bt_diag_opt, key="bd_apply_opt")
+        d = D["trades"]
+        from plotly.subplots import make_subplots  # noqa: F401
+        fg = go.Figure()
+        for nm, mk, colr in (("Winners", d["Points"] > 0, "#00e676"), ("Losers", d["Points"] <= 0, "#ff5252")):
+            q = d[mk]
+            fg.add_trace(go.Scatter(x=q["Max adverse (MAE)"], y=q["Max favourable (MFE)"], mode="markers", name=nm, marker=dict(color=colr, size=8, opacity=0.8),
+                                    text=q["Entry"], hovertemplate="%{text}<br>MAE %{x:.4g}<br>MFE %{y:.4g}<extra></extra>"))
+        if np.isfinite(S["Median SL distance"]):
+            fg.add_vline(x=S["Median SL distance"], line=dict(color="#ff5252", dash="dash"), annotation_text="median SL")
+        if np.isfinite(S["Median target distance"]):
+            fg.add_hline(y=S["Median target distance"], line=dict(color="#00e676", dash="dash"), annotation_text="median target")
+        fg.update_layout(template="plotly_dark", height=380, title="Each trade: worst move against (MAE) vs best move for (MFE) while open",
+                         xaxis_title="Max adverse excursion (pts)", yaxis_title="Max favourable excursion (pts)", margin=dict(l=10, r=10, t=40, b=10))
+        plot(brighten(fg), "bd_scatter")
+        show = d.drop(columns=[c_ for c_ in d.columns if c_.startswith("_")])
+        st.dataframe(show, hide_index=True, **STRETCH)
+        downloads(show, "sl_target_diagnosis_trades", "bd_dl")
+
+
 def tab_backtest(cfg):
     st.subheader("🧪 Backtesting")
     st.dataframe(pd.DataFrame([cfg_summary(cfg)]), hide_index=True, **STRETCH)
@@ -4072,6 +4337,9 @@ def tab_backtest(cfg):
     if c["sl_mode"] in ("Custom points",) and "/" in c["sym"]:
         st.warning("Ratio tickers trade in tiny numbers - use percentage / ATR based SL & targets.")
     st.markdown("#### Summary")
+    if r["m"]["Total trades"]:
+        st.markdown(f"**Probability of profit (historical win rate of this strategy): {r['m']['Accuracy %']:.1f}%** "
+                    f"· {r['m']['Winning trades']} winners of {r['m']['Total trades']} trades")
     show_metrics(r["m"])
     st.markdown("#### Trades")
     if len(r["tr"]):
@@ -4089,13 +4357,17 @@ def tab_backtest(cfg):
     st.markdown("#### Chart")
     ex = r["extras"]
     names = ["Ratio"] + ([ex["t1"][0], ex["t2"][0]] if ex else [])
-    figs = [candle_fig(r["df"], r["ov"], f"{c['sym']} ({c['tf']})", c["sym"], c["tf"], trades=None if c["strategy"] == STRADDLE else r["tr"], uirev="bt")]
+    figs = [(candle_fig(r["df"], r["ov"], f"{c['sym']} ({c['tf']})", c["sym"], c["tf"], trades=None if c["strategy"] == STRADDLE else r["tr"], uirev="bt"),
+             c["sym"], r["df"])]
     if ex:
         for k in ("t1", "t2"):
             nm, d, ov = ex[k]
-            figs.append(candle_fig(d, ov, f"{nm} ({c['tf']})", nm, c["tf"], height=380, uirev=f"bt{k}"))
-    for i, f in enumerate(figs):
-        st.plotly_chart(f, key=f"bt_chart_{i}", **STRETCH)
+            figs.append((candle_fig(d, ov, f"{nm} ({c['tf']})", nm, c["tf"], height=380, uirev=f"bt{k}"), nm, d))
+    for i, (f, nm_, d_) in enumerate(figs):
+        plot(f, f"bt_chart_{i}", ns="bt_", sym=nm_, df=d_, tf=c["tf"], k=c.get("swing_k"),
+             info={**{k_: str(v_) for k_, v_ in cfg_summary(c).items()}, **{k_: fmtv(v_) for k_, v_ in list(r["m"].items())[:14]}} if i == 0 else None,
+             table=r["tr"][["Entry Time (IST)", "Side", "Entry Price", "Exit Price", "Points", "Net PnL", "Exit Reason"]].tail(25) if i == 0 and len(r["tr"]) else None)
+    bt_diagnosis_ui(r)
 
 
 # ----------------------------------------------------------------------------
@@ -4519,6 +4791,10 @@ def live_panel():
         d[2].metric("Distance to SL", "—" if pos["sl"] is None else _nz(pos["side"] * (ltp - pos["sl"])))
         d[3].metric("Distance to target", "—" if pos["tgt"] is None else _nz(pos["side"] * (pos["tgt"] - ltp)))
         d[4].metric("Duration", str(pd.Timestamp.now(tz=IST) - pd.Timestamp(pos["t_entry"])).split(".")[0])
+        _v = L.get("view")
+        if _v and pos["sl"] is not None and pos["tgt"] is not None and not pos.get("tgt_disp"):
+            _pp = pop_trade(_v["df"], cfg["tf"], pos["side"], avg_e, pos["sl"], pos["tgt"])
+            st.markdown(pop_md(_pp, "Probability of profit (this position: target before stop)"), unsafe_allow_html=True)
         if cfg and (cfg["scale"]["on"] or pos["adds"]):
             e = st.columns(5)
             e[0].metric("Quantity", pos["qty"], f"+{pos['qty'] - pos['qty0']} added" if pos["adds"] else None)
@@ -4553,13 +4829,13 @@ def live_panel():
                    f"≥{REQUEST_DELAY}s between data requests")
     v = L["view"]
     if v:
-        st.plotly_chart(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=None if is_st else (pos or L["pos2"]), height=520, uirev="live"),
-                        key="live_chart", **STRETCH)
+        plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=None if is_st else (pos or L["pos2"]), height=520, uirev="live"),
+             "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"))
         if v["extras"]:
             for k in ("t1", "t2"):
                 nm, d, ov = v["extras"][k]
-                st.plotly_chart(candle_fig(d, ov, f"{nm} ({cfg['tf']})", nm, cfg["tf"], height=340, uirev=f"live{k}"),
-                                key=f"live_{k}", **STRETCH)
+                plot(candle_fig(d, ov, f"{nm} ({cfg['tf']})", nm, cfg["tf"], height=340, uirev=f"live{k}"),
+                     f"live_{k}", ns="lv_", sym=nm, df=d, tf=cfg["tf"], k=cfg.get("swing_k"))
     if L["trades"]:
         with st.expander("📈 Returns (closed live trades)", expanded=False):
             returns_section(pd.DataFrame(L["trades"]), "lv_ret", "Live returns")
@@ -4742,6 +5018,38 @@ def opt_sample(items, cap):
     return [items[i] for i in ix]
 
 
+OPT_FILTERS = {
+    "adx": "ADX", "bos": "Break of structure (BOS)", "choch": "Change of character (CHoCH)", "fvg": "Fair value gap",
+    "liq": "Liquidity sweep", "demand": "Demand zone sustain", "supply": "Supply zone sustain", "vol": "Volume Nx average",
+    "oi": "Absolute OI", "doi": "Change in OI", "regime": "Change in regime", "st": "Supertrend", "vwap": "VWAP",
+    "macd": "MACD", "bb": "Bollinger bands", "rsi": "RSI range", "angle": "Crossover angle",
+    "ema20": "Price vs EMA 20", "sma20": "Price vs SMA 20", "ema63": "Price vs EMA 63",
+    "sma50d": "Price vs 50-day SMA", "sma100d": "Price vs 100-day SMA", "sma200d": "Price vs 200-day SMA",
+}
+
+
+def flt_active(F):
+    return [k for k in OPT_FILTERS if (F["ma"].get(k) if k in F["ma"] else F.get(k, {}).get("on"))]
+
+
+def flt_with(F, keys):
+    """Copy of the filter dict where exactly `keys` are ON (parameters from the sidebar / defaults), all others OFF."""
+    import copy
+    G = copy.deepcopy(F)
+    ks = set(keys)
+    for k in OPT_FILTERS:
+        if k in G["ma"]:
+            G["ma"][k] = k in ks
+        elif k in G:
+            G[k]["on"] = k in ks
+    return G
+
+
+def flt_ov(keys):
+    ks = set(keys)
+    return {f"sb_f_{k}": (k in ks) for k in OPT_FILTERS}
+
+
 def tab_optimize(cfg):
     st.subheader("🎯 Optimization")
     st.caption("Each combination is back-tested with the same engine as the Backtesting tab (entry on next candle open, SL checked before target). "
@@ -4786,13 +5094,33 @@ def tab_optimize(cfg):
     min_tr = c3.number_input("Min trades", min_value=0, value=30, step=1, key="op_mintr")
     min_comb = c4.number_input("Min combinations per series & strategy", min_value=1, value=150, step=10, key="op_mincomb")
     top_n = c4.number_input("Rows to show", min_value=1, value=50, step=10, key="op_top")
+    st.markdown("**Entry filters**")
+    fa, fb = st.columns([1, 4])
+    f_all = fa.checkbox("Select all", value=False, key="op_f_all")
+    st.session_state.setdefault("op_f_sel", flt_active(cfg["flt"]))
+    if f_all:
+        f_sel = list(OPT_FILTERS)
+        fb.caption("All entry filters selected (parameters from the sidebar when a filter is ON there, defaults otherwise).")
+    else:
+        f_sel = fb.multiselect("Entry filters to apply", list(OPT_FILTERS), format_func=lambda k: OPT_FILTERS[k], key="op_f_sel",
+                               help="Default = the filters switched ON in the sidebar. Empty = no entry filter.")
+    f_mode = st.radio("How to use the selected filters", ["All together (AND)", "Compare: none / each alone / all together", "Compare: none vs all together"],
+                      horizontal=True, key="op_f_mode", disabled=not f_sel)
+    if not f_sel:
+        fsets = [("none", [])]
+    elif f_mode.startswith("All"):
+        fsets = [(" + ".join(f_sel) if len(f_sel) <= 4 else f"{len(f_sel)} filters", list(f_sel))]
+    elif "each alone" in f_mode:
+        fsets = [("none", [])] + [(k, [k]) for k in f_sel] + ([("ALL: " + str(len(f_sel)), list(f_sel))] if len(f_sel) > 1 else [])
+    else:
+        fsets = [("none", []), ("ALL: " + str(len(f_sel)), list(f_sel))]
     pairs = [(t, p) for t in tfs for p in pers if p in TF_PERIODS[t]]
     rr_only_ui = obj.startswith("Risk")
     pts_pair = "Custom points" in sl_sel and ("Custom points" in tg_sel or rr_only_ui)
     gen_pairs = [(a_, b_) for a_ in sl_sel for b_ in (["Risk reward"] if rr_only_ui else tg_sel)
                  if not (a_ == "Custom points" and (b_ == "Custom points" or rr_only_ui))]
-    runs = len(syms) * len(pairs) * len(strats)
-    st.caption(f"{len(syms)} tickers × {len(pairs)} timeframe/period pairs × {len(strats)} strategies = {runs} optimisation runs · "
+    runs = len(syms) * len(pairs) * len(strats) * len(fsets)
+    st.caption(f"{len(syms)} tickers × {len(pairs)} timeframe/period pairs × {len(strats)} strategies × {len(fsets)} filter set(s) = {runs} optimisation runs · "
                f"≥{REQUEST_DELAY}s between data requests (each series is fetched once and reused for every strategy) · "
                f"{len(gen_pairs)} extra SL × target type pair(s)" + (" + the points search" if pts_pair and methods else ""))
     if st.button("🚀 Run optimization", type="primary", key="op_run", disabled=not (syms and pairs and strats and ((methods and pts_pair) or gen_pairs))):
@@ -4806,13 +5134,13 @@ def tab_optimize(cfg):
                 df, ex, start, msg = load_for(cc0, sym, tf, per)
                 if df is None:
                     skipped.append(f"{sym} {tf}/{per}: {msg}")
-                    done += len(strats)
+                    done += len(strats) * len(fsets)
                     continue
                 X = Ctx(df, tf, cfg["swing_k"])
-                for sname in strats:
+                for sname, (fname, fkeys) in [(a_, b_) for a_ in strats for b_ in fsets]:
                     done += 1
-                    prog.progress(min(done / total, 1.0), text=f"{sym} {tf}/{per} · {sname} ({done}/{total})")
-                    cc = {**cc0}
+                    prog.progress(min(done / total, 1.0), text=f"{sym} {tf}/{per} · {sname} · filters: {fname} ({done}/{total})")
+                    cc = {**cc0, "flt": flt_with(cfg["flt"], fkeys)}
                     if sname.startswith("Hybrid"):
                         if not cfg["hy"]["sel"]:
                             skipped.append("Hybrid: tick strategies in the sidebar first")
@@ -4897,10 +5225,10 @@ def tab_optimize(cfg):
                         return {"Symbol": sym, "TF": tf, "Period": per, "Strategy": label, "Params": ptxt,
                                 "SL type": slt, "SL param": slp, "Target type": tgt, "Target param": tgp,
                                 "SL pts": pts[0], "Target pts": pts[1], "Trades": m["Total trades"], "Accuracy %": m["Accuracy %"],
-                                "Net points": m["Net points"], "Net PnL": m["PnL after charges"],
+                                "Probability of profit %": m["Accuracy %"], "Net points": m["Net points"], "Net PnL": m["PnL after charges"],
                                 "Profit factor": m["Profit factor"], "RR": m["Risk reward"], "Sharpe": m["Sharpe ratio"],
                                 "Expectancy": m["Expectancy"], "Max DD": m["Max drawdown"], "Score": sc,
-                                "Signal now": now_sig, "_sp": spj, "_ov": ov}
+                                "Filters": fname, "Signal now": now_sig, "_sp": spj, "_ov": {**ov, **flt_ov(fkeys)}}
                     for sc, (sl, tg), m in local:
                         rows.append(mk(sc, m, "Custom points", f"{sl:g}", "Custom points", f"{tg:g}", (sl, tg),
                                        {"sb_sl_mode": "Custom points", "sb_sl_pts": float(sl), "sb_tg_mode": "Custom points", "sb_tg_pts": float(tg)}))
@@ -4937,7 +5265,10 @@ def tab_optimize(cfg):
     df = pd.DataFrame(rows)
     show = df.drop(columns=["Score", "_sp", "_ov"], errors="ignore")
     st.caption(f"{tested} combinations tested · ranked by **{obj}** · {df['Strategy'].nunique()} strateg{'y' if df['Strategy'].nunique() == 1 else 'ies'} in the table")
-    st.dataframe(show, hide_index=True, **STRETCH)
+    b0 = rows[0]
+    st.markdown(f"**Best row: probability of profit {b0['Accuracy %']:.1f}%** ({b0['Symbol']} · {b0['TF']}/{b0['Period']} · {b0['Strategy']} · "
+                f"{b0['Trades']} trades · SL {b0['SL type']} {b0['SL param']} / target {b0['Target type']} {b0['Target param']}) - historical win rate on this data.")
+    st.dataframe(bold_cols(show, ["Probability of profit %"]), hide_index=True, **STRETCH)
     downloads(show, "optimization", "opt")
     labels = {int(r["Rank"]): f"#{int(r['Rank'])}  {r['Symbol']}  {r['TF']}/{r['Period']}  {r['Strategy']}  SL {r['SL type']} {r['SL param']} / T {r['Target type']} {r['Target param']}"
               for r in rows}
@@ -5047,6 +5378,10 @@ def scan_row(cfg, df, win):
     f_arr = info.get("_fast", (X.ema(9), 0))[0]
     s_arr = info.get("_slow", (X.ema(21), 0))[0]
     vavg = X.sma(20, "v")[-1]
+    _a = float(X.atr(14)[-1]) if np.isfinite(X.atr(14)[-1]) else 0.0
+    _sl = pos["sl"] if pos["sl"] is not None else base - side * max(_a, 1e-9)
+    _tg = pos["tgt"] if pos["tgt"] is not None else base + side * 2 * max(_a, 1e-9)
+    _pp = pop_trade(df, cfg["tf"], side, base, _sl, _tg)
     age = now - X.t[-1]
     return {"Ticker": cfg["sym"], "Timeframe": cfg["tf"], "Signal": reco(side, cfg["segment"]) if "options" in cfg["segment"] else ("LONG" if side == 1 else "SHORT"),
             "When": when, "Bars Ago": ago, "Signal Time": fmt_ts(X.t[j]), "Interval": cfg["tf"],
@@ -5065,7 +5400,8 @@ def scan_row(cfg, df, win):
             "Volume x Avg": None if not vavg or np.isnan(vavg) else round(float(X.v[-1] / vavg), 2),
             "Fast EMA": round(float(f_arr[-1]), 4), "Slow EMA": round(float(s_arr[-1]), 4),
             "Last Candle": fmt_ts(X.t[-1]), "Candle Age": f"{int(age.total_seconds())}s" if age.total_seconds() < 120 else f"{int(age.total_seconds() // 60)}m",
-            "Scanned At": fmt_ts(now), "Strategy": cfg["strategy"]}
+            "Scanned At": fmt_ts(now), "Strategy": cfg["strategy"],
+            "Probability of profit %": None if _pp["pop"] is None else round(_pp["pop"], 1)}
 
 
 # ----------------------------------------------------------------------------
@@ -5245,15 +5581,16 @@ def _drawing_prices(it):
 
 def _add_drawing(fig, x_last, it):
     kind, col = it["tool"], it.get("color", "#ffd400")
+    rc = dict(row=1, col=1) if getattr(fig, "_grid_ref", None) is not None else {}
     t1 = pd.Timestamp(it["t1"])
     t2 = pd.Timestamp(it["t2"]) if it.get("t2") else t1
     p1, p2 = float(it["p1"]), float(it["p2"]) if it.get("p2") is not None else float(it["p1"])
 
     def ln(xa, ya, xb, yb, color=col, dash=None, w=1.7):
-        fig.add_shape(type="line", x0=xa, y0=ya, x1=xb, y1=yb, line=dict(color=color, width=w, dash=dash), row=1, col=1)
+        fig.add_shape(type="line", x0=xa, y0=ya, x1=xb, y1=yb, line=dict(color=color, width=w, dash=dash), **rc)
 
     def lab(xa, ya, text, color=col, anchor="left"):
-        fig.add_annotation(x=xa, y=ya, text=text, showarrow=False, font=dict(color=color, size=11), xanchor=anchor, yanchor="bottom", row=1, col=1)
+        fig.add_annotation(x=xa, y=ya, text=text, showarrow=False, font=dict(color=color, size=11), xanchor=anchor, yanchor="bottom", **rc)
 
     def yat(t):
         return p1 if t2 == t1 else p1 + (p2 - p1) * (t - t1).total_seconds() / (t2 - t1).total_seconds()
@@ -5263,11 +5600,11 @@ def _add_drawing(fig, x_last, it):
     elif kind.startswith("Ray"):
         ln(t1, p1, x_last, yat(x_last))
     elif kind == "Horizontal line":
-        fig.add_hline(y=p1, row=1, col=1, line=dict(color=col, width=1.6), annotation_text=f"{p1:,.2f}", annotation_position="left")
+        fig.add_hline(y=p1, **rc, line=dict(color=col, width=1.6), annotation_text=f"{p1:,.2f}", annotation_position="left")
     elif kind == "Vertical line":
-        fig.add_vline(x=t1, row=1, col=1, line=dict(color=col, width=1.4, dash="dash"))
+        fig.add_vline(x=t1, **rc, line=dict(color=col, width=1.4, dash="dash"))
     elif kind.startswith("Rectangle"):
-        fig.add_shape(type="rect", x0=t1, x1=t2, y0=p1, y1=p2, line=dict(color=col, width=1.4), fillcolor=col, opacity=0.14, row=1, col=1)
+        fig.add_shape(type="rect", x0=t1, x1=t2, y0=p1, y1=p2, line=dict(color=col, width=1.4), fillcolor=col, opacity=0.14, **rc)
     elif kind == "Parallel channel":
         p3 = float(it.get("p3", p1))
         off = p3 - p1
@@ -5283,7 +5620,7 @@ def _add_drawing(fig, x_last, it):
             lab(xa, y, f"{r:g}  ({y:,.2f})", FIB_COLORS.get(r, col))
         if 0.5 in lv and 0.618 in lv:
             fig.add_shape(type="rect", x0=xa, x1=x_last, y0=p2 - (p2 - p1) * 0.5, y1=p2 - (p2 - p1) * 0.618,
-                          line=dict(width=0), fillcolor="#66bb6a", opacity=0.12, row=1, col=1)
+                          line=dict(width=0), fillcolor="#66bb6a", opacity=0.12, **rc)
         ln(t1, p1, t2, p2, "#cfd3da", "dot", 1.0)
     elif kind == "Fibonacci extension":
         lv = it.get("levels", FIB_EXT)
@@ -5303,6 +5640,10 @@ def _add_drawing(fig, x_last, it):
 
 def ca_draw_state(sym):
     return st.session_state.setdefault("ca_draw", {}).setdefault(sym, [])
+
+
+def draw_all_on():
+    return bool(st.session_state.get("sb_draw_all"))
 
 
 def cb_draw_add(sym, s, df_times):
@@ -5344,9 +5685,11 @@ def cb_draw_reset(s, a1, p1, a2, p2, p3):
     ss[f"cad_{s}_a1"], ss[f"cad_{s}_p1"], ss[f"cad_{s}_a2"], ss[f"cad_{s}_p2"], ss[f"cad_{s}_p3"] = a1, p1, a2, p2, p3
 
 
-def ca_draw_ui(sym, df, X, k):
-    """Drawing board for one ticker. Anchors default to the last two confirmed swing pivots."""
-    s = slug(sym)
+def ca_draw_ui(sym, df, X, k, ns="", expanded=True):
+    """Drawing board for one ticker. Anchors default to the last two confirmed swing pivots.
+    ns: prefix that keeps the widgets / saved drawings of another tab's chart of the same ticker separate."""
+    s = ns + slug(sym)
+    sym = ns + sym
     H, L = _pivot_lists(X, int(k))
     n = len(df)
     piv = sorted(([(j, v) for j, v, _ in H[-1:]] + [(j, v) for j, v, _ in L[-1:]]), key=lambda t: t[0])
@@ -5358,7 +5701,7 @@ def ca_draw_ui(sym, df, X, k):
     p3d = v1 - (v2 - v1) * 0.5
     for kk, vv in (("a1", d1), ("p1", float(v1)), ("a2", d2), ("p2", float(v2)), ("p3", float(p3d)), ("color", "#ffd400")):
         st.session_state.setdefault(f"cad_{s}_{kk}", vv)
-    with st.expander(f"✏️ Drawing board - {sym}", expanded=True):
+    with st.expander(f"✏️ Drawing board - {sym}", expanded=expanded):
         st.caption("Pick a tool, set the two anchors (candles ago + price; they start at the last two swing pivots) and press Add. "
                    "Drawings are saved for this ticker while the app runs. You can also sketch freehand on the chart with the toolbar "
                    "(line / open path / shape / circle / eraser) - those stay while you remain on the page but are not stored.")
@@ -5396,6 +5739,174 @@ def ca_draw_ui(sym, df, X, k):
 
 CA_DRAW_CFG = {"displaylogo": False, "scrollZoom": True,
                "modeBarButtonsToAdd": ["drawline", "drawopenpath", "drawclosedpath", "drawcircle", "drawrect", "eraseshape"]}
+
+
+
+# ----------------------------------------------------------------------------
+# Export a chart to Word (.docx): rendered with matplotlib from the plotly figure (no kaleido / browser needed)
+# ----------------------------------------------------------------------------
+def fig_png(fg, width=11.0, height=6.0):
+    """PNG bytes of a plotly figure: candlesticks, lines / markers, bars, horizontal / vertical lines, boxes and text notes."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    plt.rcParams.update({"axes.facecolor": "#10141c", "figure.facecolor": "#10141c", "savefig.facecolor": "#10141c", "text.color": "#e8e8e8",
+                         "axes.labelcolor": "#e8e8e8", "xtick.color": "#e8e8e8", "ytick.color": "#e8e8e8", "axes.edgecolor": "#444a58"})
+    fig, ax = plt.subplots(figsize=(width, height), dpi=150)
+    tr = [t for t in fg.data if getattr(t, "yaxis", None) in (None, "y")]
+    candles = [t for t in tr if t.type == "candlestick"]
+    xs_ref = None
+    if candles:
+        c0 = candles[0]
+        xs_ref = pd.to_datetime(pd.Series(list(c0.x)))
+        n = len(xs_ref)
+        for i in range(n):
+            o_, h_, l_, c_ = c0.open[i], c0.high[i], c0.low[i], c0.close[i]
+            col = "#26a69a" if c_ >= o_ else "#ef5350"
+            ax.vlines(i, l_, h_, color=col, linewidth=0.7)
+            ax.add_patch(Rectangle((i - 0.35, min(o_, c_)), 0.7, max(abs(c_ - o_), 1e-12), color=col, linewidth=0))
+        ax.set_xlim(-1, n + max(2, int(0.03 * n)))
+        step = max(1, n // 8)
+        ticks = list(range(0, n, step))
+        fmt = "%d-%b-%y" if (xs_ref.iloc[-1] - xs_ref.iloc[0]).days > 5 else "%d-%b %H:%M"
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([xs_ref.iloc[i].strftime(fmt) for i in ticks], rotation=20, ha="right", fontsize=7)
+        xv = xs_ref.values
+
+        def px(v):
+            try:
+                return float(np.searchsorted(xv, np.datetime64(pd.Timestamp(v).tz_localize(None) if pd.Timestamp(v).tzinfo else pd.Timestamp(v))))
+            except Exception:  # noqa
+                return None
+    else:
+        def px(v):
+            return v
+    for t in tr:
+        if t.type == "candlestick" or t.x is None or t.y is None or len(t.x) == 0:
+            continue
+        try:
+            xx = [px(v) if candles else v for v in t.x]
+        except Exception:  # noqa
+            continue
+        nm = t.name if (t.name and getattr(t, "showlegend", True) is not False) else None
+        if t.type == "bar" and not candles:
+            ax.bar(range(len(t.y)) if isinstance(t.x[0], str) else xx, t.y, color=(t.marker.color if t.marker and isinstance(t.marker.color, str) else "#4fc3f7"), label=nm)
+            if isinstance(t.x[0], str):
+                ax.set_xticks(range(len(t.x)))
+                ax.set_xticklabels([str(v) for v in t.x], rotation=30, ha="right", fontsize=7)
+        elif t.type == "scatter":
+            mode = t.mode or "lines"
+            colr = (t.line.color if t.line and t.line.color else (t.marker.color if t.marker and isinstance(t.marker.color, str) else None))
+            if not candles and len(t.x) and isinstance(t.x[0], str):
+                xx = list(range(len(t.x)))
+            if "lines" in mode:
+                ax.plot(xx, list(t.y), color=colr, linewidth=1.1, label=nm)
+            if "markers" in mode:
+                ax.scatter(xx, list(t.y), s=18, color=colr, label=None if "lines" in mode else nm, zorder=3)
+    for sh in fg.layout.shapes or []:
+        try:
+            colr = sh.line.color if sh.line and sh.line.color else "#ffd400"
+            if sh.type == "line":
+                if sh.xref == "paper" or sh.x0 is None:
+                    ax.axhline(sh.y0, color=colr, linewidth=1, linestyle="--")
+                else:
+                    ax.plot([px(sh.x0), px(sh.x1)], [sh.y0, sh.y1], color=colr, linewidth=1.2)
+            elif sh.type == "rect" and sh.x0 is not None:
+                x0, x1 = px(sh.x0), px(sh.x1)
+                ax.add_patch(Rectangle((min(x0, x1), min(sh.y0, sh.y1)), abs(x1 - x0), abs(sh.y1 - sh.y0), facecolor=colr, alpha=0.15, edgecolor=colr))
+        except Exception:  # noqa
+            continue
+    for an in fg.layout.annotations or []:
+        try:
+            if an.x is not None and an.y is not None and an.text and an.xref in (None, "x") and not isinstance(an.y, str):
+                xv_ = px(an.x) if candles else an.x
+                if xv_ is not None and not isinstance(xv_, str):
+                    ax.text(xv_, an.y, str(an.text).replace("<br>", " ").replace("<b>", "").replace("</b>", "")[:40], fontsize=6.5, color="#ffd400", va="bottom")
+        except Exception:  # noqa
+            continue
+    ttl = fg.layout.title.text if fg.layout.title and fg.layout.title.text else ""
+    ax.set_title(str(ttl).replace("<br>", " ").replace("<b>", "").replace("</b>", ""), fontsize=11, color="#ffffff")
+    ax.grid(color="#2a303c", linewidth=0.5)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=7, loc="upper left", facecolor="#10141c", edgecolor="#444a58", ncol=4)
+    fig.tight_layout()
+    bio = io.BytesIO()
+    fig.savefig(bio, format="png")
+    plt.close(fig)
+    return bio.getvalue()
+
+
+def fig_docx(fg, title, info=None, table=None):
+    """Word document with the chart picture, a time stamp, optional key facts and an optional table."""
+    from docx import Document
+    from docx.shared import Inches
+    doc = Document()
+    doc.add_heading(str(title)[:120], level=1)
+    doc.add_paragraph(f"Generated {datetime.now().strftime('%d-%b-%Y %H:%M')} IST · for study only, not investment advice.")
+    doc.add_picture(io.BytesIO(fig_png(fg)), width=Inches(6.5))
+    if info:
+        doc.add_heading("Details", level=2)
+        tb = doc.add_table(rows=0, cols=2)
+        tb.style = "Light Grid Accent 1"
+        for k_, v_ in info.items():
+            r_ = tb.add_row().cells
+            r_[0].text, r_[1].text = str(k_), str(v_)
+    if table is not None and len(table):
+        doc.add_heading("Table", level=2)
+        t_ = table.head(40)
+        tb = doc.add_table(rows=1, cols=len(t_.columns))
+        tb.style = "Light Grid Accent 1"
+        for i_, c_ in enumerate(t_.columns):
+            tb.rows[0].cells[i_].text = str(c_)
+        for _, row in t_.iterrows():
+            cells = tb.add_row().cells
+            for i_, v_ in enumerate(row):
+                cells[i_].text = "" if pd.isna(v_) else (f"{v_:,.2f}" if isinstance(v_, float) else str(v_))
+    bio = io.BytesIO()
+    doc.save(bio)
+    return bio.getvalue()
+
+
+def doc_btn(fg, key, title=None, info=None, table=None):
+    """Download button: 'Export chart to Word'. The file is only built when the button is pressed."""
+    try:
+        import docx  # noqa: F401
+    except Exception:  # noqa
+        st.caption("📄 Word export needs `python-docx` (pip install python-docx).")
+        return
+    ttl = title or (fg.layout.title.text if fg.layout.title and fg.layout.title.text else "Chart")
+    nm = re.sub(r"[^A-Za-z0-9 ._-]+", "", str(ttl)).strip().replace(" ", "_")[:60] or "chart"
+    st.download_button("📄 Export chart to Word (.docx)", data=lambda: fig_docx(fg, ttl, info, table), file_name=f"{nm}.docx",
+                       mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", key=f"{key}_docx")
+
+
+def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True):
+    """st.plotly_chart with the manual drawing tools. When the sidebar switch '✏️ Drawing tools on all charts' is on, the chart gets the
+    toolbar tools (line / path / shape / circle / eraser) and - for candle charts (ns, sym, df given) - the same drawing board as Chart
+    analysis (trendline, ray, horizontal / vertical line, zone, channel, Fibonacci, measure, text) with drawings kept per ticker."""
+    if not draw_all_on():
+        st.plotly_chart(fg, key=key, **STRETCH)
+        if export:
+            doc_btn(fg, key, info=info, table=table)
+        return
+    if ns and sym and df is not None and len(df) > 5:
+        try:
+            kk = int(k or st.session_state.get("sb_swing_k", 5) or 5)
+            X = Ctx(df, tf or "1d", kk)
+            ca_draw_ui(sym, df, X, kk, ns=ns, expanded=False)
+            xl = pd.Timestamp(df.index[-1]).tz_localize(None) if pd.Timestamp(df.index[-1]).tzinfo else pd.Timestamp(df.index[-1])
+            for it in ca_draw_state(ns + sym):
+                try:
+                    _add_drawing(fg, xl, it)
+                except Exception:  # noqa
+                    pass
+        except Exception as e:  # noqa
+            st.caption(f"drawing board unavailable here ({type(e).__name__})")
+    fg.update_layout(newshape=dict(line=dict(color="#ffd400", width=2)), dragmode="pan")
+    st.plotly_chart(fg, key=key, config=CA_DRAW_CFG, **STRETCH)
+    if export:
+        doc_btn(fg, key, info=info, table=table)
 
 
 # ---- bins (ratio / difference tickers) ------------------------------------------------------------
@@ -5977,7 +6488,96 @@ def ca_reco(an, X, pats=()):
     return {"side": side, "score": score, "conf": conf, "plans": plans, "reasons": ru, "against": rc, "atr": a, "price": price}
 
 
-def ca_reco_ui(rc, sym, tf):
+
+# ----------------------------------------------------------------------------
+# Probability of profit (PoP): replay the same SL / target distances on past candles that looked like now
+# ----------------------------------------------------------------------------
+def pop_trade(df, tf, side, entry, sl, tgs, H=None, top_frac=0.3):
+    """P(target is reached before the stop within H candles), from history.
+    Every past candle is a trial: enter at its close with the same SL / target distance (as % of price), walk the next H candles
+    (SL checked before target inside one candle). Trials are weighted to the `top_frac` most similar set-ups to now
+    (RSI, trend, momentum, volatility, range position, volume, MACD); with too few similar trials all bars are used.
+    tgs: one target or a list. Returns a list of dicts (one per target): pop (%), n (resolved trials), basis, pop_all, open_pct."""
+    single = not isinstance(tgs, (list, tuple))
+    tgs = [tgs] if single else list(tgs)
+    out = []
+    try:
+        from numpy.lib.stride_tricks import sliding_window_view as swv
+        X = Ctx(df, tf, 3)
+        n = X.n
+        if H is None:
+            H = 20 if TF_MIN.get(tf, 1) >= 1440 else 40
+        H = int(max(5, min(H, n // 4)))
+        if n < H + 60 or not (entry and sl and np.isfinite(entry) and np.isfinite(sl)):
+            raise ValueError("not enough history")
+        m = n - H
+        hi = swv(X.h[1:], H)[:m]
+        lo = swv(X.l[1:], H)[:m]
+        c = X.c[:m]
+        w = np.ones(m)
+        basis = "all past candles"
+        try:
+            F = ss_features(X)
+            M = np.column_stack([F[k] for k in F if not (k.startswith("Volume") and not np.isfinite(F[k]).any())])
+            ok = np.isfinite(M).all(axis=1)
+            if ok[-1] and ok.sum() > 100:
+                mu, sd = M[ok].mean(0), M[ok].std(0)
+                sd[sd == 0] = 1.0
+                Z = np.clip((M - mu) / sd, -4, 4)
+                with np.errstate(invalid="ignore"):
+                    rms = np.sqrt(np.nanmean((Z - Z[-1]) ** 2, axis=1))
+                rm = rms[:m].copy()
+                rm[~ok[:m]] = np.inf
+                k_ = max(40, int(top_frac * m))
+                if np.isfinite(rm).sum() >= k_:
+                    thr = np.partition(rm, k_ - 1)[k_ - 1]
+                    w = (rm <= thr).astype(float)
+                    basis = f"the {int(w.sum())} most similar past candles"
+        except Exception:  # noqa
+            pass
+        slf = abs(entry - sl) / entry
+        for tg in tgs:
+            tgf = abs(tg - entry) / entry
+            if side == 1:
+                t_hit = hi >= (c * (1 + tgf))[:, None]
+                s_hit = lo <= (c * (1 - slf))[:, None]
+            else:
+                t_hit = lo <= (c * (1 - tgf))[:, None]
+                s_hit = hi >= (c * (1 + slf))[:, None]
+            ft = np.where(t_hit.any(1), t_hit.argmax(1), H + 1)
+            fs = np.where(s_hit.any(1), s_hit.argmax(1), H + 1)
+            win, loss = ft < fs, (fs <= ft) & (fs <= H)
+            res = (win | loss)
+            def share(wt):
+                den = float((wt * res).sum())
+                return (100.0 * float((wt * win).sum()) / den, int(((wt > 0) & res).sum())) if den > 0 else (None, 0)
+            pa, _ = share(np.ones(m))
+            pw, nw = share(w)
+            out.append({"pop": pw, "n": nw, "basis": basis, "pop_all": pa, "H": H,
+                        "open_pct": 100.0 * float(((w > 0) & ~res).sum() / max((w > 0).sum(), 1))})
+    except Exception as e:  # noqa
+        out = [{"pop": None, "n": 0, "basis": f"n/a ({e})", "pop_all": None, "H": H or 0, "open_pct": None} for _ in tgs]
+    return out[0] if single else out
+
+
+def pop_md(p, label="Probability of profit"):
+    """Bold one-line statement for a pop_trade() result."""
+    if not p or p.get("pop") is None:
+        return f"**{label}: n/a** ({(p or {}).get('basis', 'no data')})"
+    return (f"**{label}: {p['pop']:.1f}%**  <span style='opacity:.7'>(target before stop within {p['H']} candles · {p['n']} past trials · "
+            f"{p['basis']}; all-bars base rate {p['pop_all']:.1f}%)</span>")
+
+
+def bold_cols(df, cols):
+    cols = [c_ for c_ in cols if c_ in df.columns]
+    try:
+        return df.style.map(lambda v: "font-weight: bold", subset=cols) if cols else df
+    except Exception:  # noqa
+        return df
+
+
+def ca_reco_ui(rc, sym, tf, df=None):
+    hist = df
     st.markdown("#### 🎯 Trade plan (idea generated by rules - not advice)")
     d = {1: "🟢 LONG (buy)", -1: "🔴 SHORT (sell)", 0: "🟡 NO CLEAR EDGE - wait for a trigger"}[rc["side"]]
     c = st.columns(3)
@@ -5995,9 +6595,19 @@ def ca_reco_ui(rc, sym, tf):
                "Distance %": round((pl["sl"] / pl["entry"] - 1) * 100, 2), "Why": pl["sl_note"].replace("**", "")}]
         rr += [{"Level": t["Target"], "Price": t["Price"], "Reward : Risk": t["Reward : Risk"], "Distance %": t["Distance %"],
                 "Why": t["Why"].replace("**", "")} for t in pl["targets"]]
-        df = pd.DataFrame(rr)
-        df["Price"] = df["Price"].round(4)
-        st.dataframe(df, hide_index=True, **STRETCH)
+        tdf = pd.DataFrame(rr)
+        tdf["Price"] = tdf["Price"].round(4)
+        if hist is not None and pl["targets"] and pl["side"] in (1, -1):
+            pps = pop_trade(hist, tf, pl["side"], pl["entry"], pl["sl"], [t["Price"] for t in pl["targets"]])
+            tdf["Probability of profit %"] = [None, None] + [None if p_["pop"] is None else round(p_["pop"], 1) for p_ in pps]
+            for r_, v_ in zip(rr, tdf["Probability of profit %"]):
+                r_["Probability of profit %"] = v_
+            st.markdown(f"**Probability of profit (target reached before the stop-loss): "
+                        + " · ".join(f"{t['Target']} {('%.1f%%' % p_['pop']) if p_['pop'] is not None else 'n/a'}" for t, p_ in zip(pl["targets"], pps)) + "**")
+            st.caption(f"Historical replay of this plan's SL / target distances: {pps[0]['basis']}, {pps[0]['n']} resolved trials within {pps[0]['H']} candles "
+                       f"(all-bars base rate for T1: {pps[0]['pop_all']:.1f}%). A statistic of the past, not a guarantee." if pps[0]["pop"] is not None else
+                       "Probability of profit could not be estimated (not enough history).")
+        st.dataframe(bold_cols(tdf, ["Probability of profit %"]), hide_index=True, **STRETCH)
         for r_ in rr:
             r_["Plan"] = pl["name"]
         rows += rr
@@ -6102,7 +6712,8 @@ def tab_analysis(cfg):
                            show_bars=int(show_bars), height=int(height), patterns=pats, draw=ca_draw_state(sym) if draw_on else None)
             if draw_on:
                 fg.update_layout(newshape=dict(line=dict(color="#ffd400", width=2)), dragmode="pan")
-            st.plotly_chart(fg, key=f"ca_chart_{slug(sym)}", config=CA_DRAW_CFG if draw_on else None, **STRETCH)
+            st.plotly_chart(fg, key=f"ca_chart_{slug(sym)}", config=CA_DRAW_CFG if (draw_on or draw_all_on()) else None, **STRETCH)
+            doc_btn(fg, f"ca_chart_{slug(sym)}", info={"Ticker": sym, "Timeframe": tf_, "Period": per_, "Bias": an["bias"], "Last close": fp(last), "ATR(14)": fp(an["atr"])})
             if pat_on:
                 st.markdown("#### 📐 Chart patterns")
                 if not pat_sel:
@@ -6116,11 +6727,11 @@ def tab_analysis(cfg):
                     for key in ("t1", "t2"):
                         nm, d = it["ex"][key]
                         Xe = Ctx(d, tf_, int(k))
-                        st.plotly_chart(ca_figure(d, Xe, 0, sel, f"{nm} ({tf_})", nm, tf_, show_bars=int(show_bars), height=int(height) * 0.7),
-                                        key=f"ca_leg_{slug(sym)}_{key}", **STRETCH)
+                        plot(ca_figure(d, Xe, 0, sel, f"{nm} ({tf_})", nm, tf_, show_bars=int(show_bars), height=int(height) * 0.7),
+                             f"ca_leg_{slug(sym)}_{key}")
             if it["ex"]:
                 ca_bins_ui(sym, it, {a: b for a, b in data["items"].items() if b.get("df") is not None}, tf_)
-            ca_reco_ui(ca_reco(an, X, pats), sym, tf_)
+            ca_reco_ui(ca_reco(an, X, pats), sym, tf_, df=df)
             st.markdown("#### Levels & market read-out")
             lc, rc = st.columns([3, 2])
             with lc:
@@ -6970,6 +7581,8 @@ def tab_rule16(cfg):
             if tb:
                 st.dataframe(pd.DataFrame(tb), hide_index=True, **STRETCH)
     if rows:
+        st.markdown("**Probability of the close staying inside the band (normal assumption): ±1σ ≈ 68.3% · ±2σ ≈ 95.4% · ±3σ ≈ 99.7%** "
+                    "(so ≈ 15.9% / 2.3% / 0.13% for a move beyond +1σ / +2σ / +3σ on one side).")
         st.caption("Probability the close stays inside the band (normal assumption): 1σ ≈ 68.3 %, 2σ ≈ 95.4 %, 3σ ≈ 99.7 %. "
                    "Markets have fat tails, so treat 3σ as a guide, not a ceiling. Educational - not investment advice.")
         downloads(pd.DataFrame(rows), "rule_of_16_levels", "r16_dl")
@@ -7124,6 +7737,9 @@ def tab_optprob(cfg):
     st.markdown(f"**Distance band:** {band}.  \nσ = IV × √(T) = {iv:.2f}% × √({days:g}/{365 if basis.startswith('Calendar') else 252}) = **{sig * 100:.3f}%** "
                 f"→ ±{spot * sig:,.1f} pts. Required {'rise' if is_call else 'fall'} of **{abs(rows[-1]['Move (pts)']):,.0f} pts** "
                 f"({abs(rows[-1]['Move (%)']):.2f}%) = **{abs(z_t):.2f}σ**.")
+    st.markdown(f"**Probability of profit: {rows[-1]['P(expiry beyond) %']:.2f}% to reach the target level at expiry · "
+                f"{rows[-1]['P(touch before expiry) %']:.2f}% to touch it before expiry · {rows[1]['P(expiry beyond) %']:.2f}% to finish in the money "
+                f"(model: lognormal / VIX-based σ)**")
     st.dataframe(pd.DataFrame(rows), hide_index=True, **STRETCH)
     st.caption("“P(expiry beyond)” is the chance the underlying closes beyond the level at expiry (above for CE, below for PE). "
                "“P(touch)” ≈ 2 × that probability (reflection principle, zero drift) - the chance the underlying trades through the level at any time "
@@ -7173,7 +7789,7 @@ def tab_optprob(cfg):
     fg.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=30, b=10),
                      legend=dict(orientation="h", y=1.1, x=0))
     fg.update_yaxes(showgrid=False, secondary_y=True, visible=False)
-    st.plotly_chart(brighten(fg), key=f"pp_chart_{s}", **STRETCH)
+    plot(brighten(fg), f"pp_chart_{s}")
     downloads(pd.DataFrame(rows), f"option_probability_{s}", "pp_dl")
     st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
                "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
@@ -7418,7 +8034,14 @@ def scv_panel(cfg, syms, tf, days, n, vol_x, recent, strict, minp, show_all, bar
         w = d.tail(int(recent))
         hit = bool(w["hit"].any())
         l = w[w["hit"]].iloc[-1] if hit else d.iloc[-1]
-        rows.append({"Ticker": sym, "Match": hit, "Phase now": (d["phase"].iloc[-1] or "no clear phase"),
+        pp_ = None
+        if hit:
+            try:
+                at_ = float(Ctx(df, tf, 3).atr(14)[-1])
+                pp_ = pop_trade(df, tf, 1, float(df["close"].iloc[-1]), float(df["close"].iloc[-1]) - at_, float(df["close"].iloc[-1]) + 2 * at_)["pop"]
+            except Exception:  # noqa
+                pp_ = None
+        rows.append({"Ticker": sym, "Match": hit, "Probability of profit %": None if pp_ is None else round(pp_, 1), "Phase now": (d["phase"].iloc[-1] or "no clear phase"),
                      "Signal": "Short covering" if hit else "-", "Price": round(float(l["close"]), 2),
                      f"Price chg % ({n} bars)": round((l["close"] / d["close"].iloc[-1 - n] - 1) * 100, 2),
                      "OI": int(l["oi"]), f"OI chg % ({n} bars)": round((l["oi"] / d["oi"].iloc[-1 - n] - 1) * 100, 2), "ΔOI": int(l["doi"]) if np.isfinite(l["doi"]) else None,
@@ -7496,11 +8119,11 @@ def tab_scv(cfg):
         if len(hits):
             pick = st.selectbox("Apply a matched ticker to the sidebar", list(hits["Ticker"]), key="scv_pick")
             st.button("⬅ Apply to sidebar", on_click=cb_apply, args=(pick, None, None), key="scv_apply")
-        plot = list(R["store"]) if show_all else list(hits["Ticker"]) if len(hits) else []
-        for sym in plot:
+        plot_syms = list(R["store"]) if show_all else list(hits["Ticker"]) if len(hits) else []
+        for sym in plot_syms:
             d = R["store"][sym].tail(int(bars))
-            st.plotly_chart(scv_figure(d, f"{sym} ({R['tf']}) - futures OI", R["n"], sym=sym, tf=R["tf"]), key=f"scv_ch_{slug(sym)}", **STRETCH)
-        if not plot and len(tbl):
+            plot(scv_figure(d, f"{sym} ({R['tf']}) - futures OI", R["n"], sym=sym, tf=R["tf"]), f"scv_ch_{slug(sym)}")
+        if not plot_syms and len(tbl):
             st.info("No ticker shows short covering right now." + ("" if not len(bad) else " Some tickers had data problems - see the list above / tick 'Show all scanned tickers'."))
         st.caption("Phase legend (price vs open interest over the last n bars): **Short covering** = price ↑ & OI ↓ · Long build-up = price ↑ & OI ↑ · "
                    "Short build-up = price ↓ & OI ↑ · Long unwinding = price ↓ & OI ↓.")
@@ -8143,8 +8766,8 @@ def tab_currency(cfg):
             m[1].metric("Native currency", nat if nat != "native" else "-")
             m[2].metric("Last candle (IST)", fmt_ts(d2.index[-1])[5:16])
             m[3].button("⬅ Apply to sidebar", on_click=cb_apply, args=(s_, tf_, D["pers"][-1]), key=f"fx_apply_{slug(s_)}")
-            st.plotly_chart(ca_figure(d2, X, 0, sel, f"{lab} ({tf_})", s_, tf_, show_bars=int(show_bars), height=int(height)),
-                            key=f"fx_chart_{slug(s_)}", **STRETCH)
+            plot(ca_figure(d2, X, 0, sel, f"{lab} ({tf_})", s_, tf_, show_bars=int(show_bars), height=int(height)),
+                 f"fx_chart_{slug(s_)}", ns="fx_", sym=s_, df=d2, tf=tf_, k=int(k))
             t = d2[["open", "high", "low", "close"]].copy()
             t["Change (pts)"] = t["close"].diff()
             t["Change %"] = t["close"].pct_change() * 100
@@ -8202,7 +8825,7 @@ def tab_straddle(cfg):
                 fg = go.Figure(go.Bar(x=df["Expiry"], y=df["% of spot"], marker_color="#4fc3f7", text=df["% of spot"], textposition="outside"))
                 fg.update_layout(template="plotly_dark", height=340, title="ATM straddle cost as % of spot, by expiry",
                                  margin=dict(l=10, r=10, t=40, b=10))
-                st.plotly_chart(brighten(fg), key="sa_snapfig", **STRETCH)
+                plot(brighten(fg), "sa_snapfig")
         return
     kind = c2.selectbox("Expiry type", ["Weekly", "Monthly"], index=1 if not is_indian(sym) else 0, key="sa_kind")
     back = c3.number_input("Cycles back (0 = upcoming expiry)", min_value=0, value=0, step=1, key="sa_back")
@@ -8292,7 +8915,7 @@ def tab_straddle(cfg):
     m[4].metric("Short-straddle P&L now", f"{(s0 - now_v) * r['qty']:,.0f}")
     lab = "Black-Scholes model" if r["mode"] == "model" else "Dhan actual premiums (rolling ATM)"
     fg = straddle_fig(d, K0, f"{r['sym']} · {lab} · {r['start']} → {r['expiry']}", r["mode"] == "dhan", r["qty"])
-    st.plotly_chart(brighten(fg), key="sa_fig", **STRETCH)
+    plot(brighten(fg), "sa_fig")
     if r["mode"] == "model":
         st.caption("⚠ Model estimate: Black-Scholes with IV = realised volatility × multiplier (real option IV, skew, events and bid-ask are not captured). "
                    "Strike is fixed at the day-1 ATM; the grey dashed line re-centres the ATM strike every candle. Dotted = projection with spot held at the last price. "
@@ -8776,8 +9399,16 @@ def ps_scan(X, sel, P, notes=None):
 def ps_rows(sym, df, tf, pats):
     rows = []
     last = float(df["close"].iloc[-1])
+    _pc = {}
+    try:
+        _atr = float(X.atr(14)[-1])
+    except Exception:  # noqa
+        _atr = 0.0
     for p in pats:
         lvl, ago = p.get("level"), p.get("ago")
+        sd_ = {"bull": 1, "bear": -1}.get(p["bias"], 0)
+        if sd_ and _atr > 0 and sd_ not in _pc:
+            _pc[sd_] = pop_trade(df, tf, sd_, last, last - sd_ * _atr, last + sd_ * 2 * _atr)
         when = ""
         if ago is not None:
             ts = fmt_ts(df.index[len(df) - 1 - int(ago)])
@@ -8786,6 +9417,7 @@ def ps_rows(sym, df, tf, pats):
                      "Status": p.get("status", ""), "Key level": round(float(lvl), 2) if lvl is not None else None, "Close": round(last, 2),
                      "Close vs level %": round((last / lvl - 1) * 100, 2) if lvl else None,
                      "Bars ago": int(ago) if ago is not None else None, "Event date (IST)": when,
+                     "Probability of profit %": (None if sd_ not in _pc or _pc[sd_]["pop"] is None else round(_pc[sd_]["pop"], 1)),
                      "Details": p["text"].replace("**", ""), "_p": p})
     return rows
 
@@ -8874,7 +9506,9 @@ def tab_patterns(cfg):
     view = [r_ for r_ in rows if r_["Bias"] in bias_f and (not pat_f or r_["Pattern"] in pat_f)]
     if view:
         tbl = pd.DataFrame([{k_: v_ for k_, v_ in r_.items() if k_ != "_p"} for r_ in view])
-        st.dataframe(tbl, hide_index=True, **STRETCH)
+        st.markdown("**Probability of profit %** = share of the most similar past candles where a 2×ATR target in the pattern's direction was reached "
+                    "before a 1×ATR stop within 20-40 candles (neutral patterns have no direction → blank).")
+        st.dataframe(bold_cols(tbl, ["Probability of profit %"]), hide_index=True, **STRETCH)
         downloads(tbl, "chart_pattern_scan", "ps_dl")
         pick = st.selectbox("Apply a ticker to the sidebar", list(dict.fromkeys(tbl["Ticker"])), key="ps_pick")
         st.button("⬅ Apply to sidebar", on_click=cb_apply, args=(pick, R["tf"], R["per"]), key="ps_apply")
@@ -8909,7 +9543,7 @@ def tab_patterns(cfg):
         st.caption(r_["Details"])
         fg = ca_figure(df, X, 0, {}, f"{r_['Ticker']} ({R['tf']}) - {r_['Pattern']}", r_["Ticker"], R["tf"],
                        show_bars=max(120, int(R["P"]["lookback"])), height=520, patterns=[r_["_p"]])
-        st.plotly_chart(fg, key=f"ps_ch_{n_}_{slug(r_['Ticker'])}", **STRETCH)
+        plot(fg, f"ps_ch_{n_}_{slug(r_['Ticker'])}", ns="ps_", sym=r_["Ticker"], df=df, tf=R["tf"], k=int(R["P"]["k"]))
     if R["errs"]:
         with st.expander(f"{len(R['errs'])} tickers could not be loaded"):
             st.write("\n".join(R["errs"][:60]))
@@ -9046,7 +9680,7 @@ def ss_analyse(df, tf, P):
                      "Median bars to move": int(np.median([e["bars"] for e in use])), "Past dates (IST)": " | ".join(past),
                      "Set-up now": " · ".join(b_ for b_ in bits if b_), "Entry": round(e_now, 2), "SL": round(sl_px, 2), "Target": round(tg_px, 2),
                      "Risk %": round(slp, 2), "Expected return %": round(tgt, 2), "R:R": round(tgt / slp, 2),
-                     "Win rate % (all similar bars)": round(float((rets > 0).mean() * 100), 1) if len(rets) else None,
+                     "Probability of profit %": round(float((rets > 0).mean() * 100), 1) if len(rets) else None,
                      "Expectancy % / trade": round(float(rets.mean()), 2) if len(rets) else None, "Similar bars tested": len(rets),
                      "Entry time (IST)": fmt_ts(df.index[-1])[:10 if TF_MIN.get(tf, 0) >= 1440 else 16]})
         for j, e in enumerate(good):
@@ -9202,10 +9836,10 @@ def tab_similar(cfg):
                 f"past move ≥ {R['P']['r']:g}% within {R['P']['H']} candles · {R['ts']}")
     cols = ["Ticker", "Timeframe", "Period", "Direction", "Similarity %", "Past moves", "Similar past moves", "Median past move %", "Median bars to move",
             "Past dates (IST)", "Set-up now"] + (["Patterns now"] if any("Patterns now" in x for x in rows) else []) + \
-           ["Entry", "SL", "Target", "Risk %", "Expected return %", "R:R", "Win rate % (all similar bars)", "Expectancy % / trade", "Similar bars tested", "Entry time (IST)"]
+           ["Entry", "SL", "Target", "Risk %", "Expected return %", "R:R", "Probability of profit %", "Expectancy % / trade", "Similar bars tested", "Entry time (IST)"]
     if rows:
         tbl = pd.DataFrame([{k: x.get(k) for k in cols} for x in rows])
-        st.dataframe(tbl, hide_index=True, **STRETCH)
+        st.dataframe(bold_cols(tbl, ["Probability of profit %"]), hide_index=True, **STRETCH)
         downloads(tbl, "similar_setups", "ss_dl")
         st.caption("Entry = last close. SL = 75th-percentile adverse move of the analogs (floored at 1×, capped at 3× ATR). Target per the setting above. "
                    "Win rate / expectancy replay this exact entry-SL-target on all past bars with similarity ≥ threshold (SL checked before target, no costs).")
@@ -9248,10 +9882,11 @@ def tab_similar(cfg):
         long_ = x["Direction"] == "Long"
         st.markdown(f"##### {'🟢' if long_ else '🔴'} {x['Ticker']} - {x['Direction']} · entry {x['Entry']:g} · SL {x['SL']:g} · target {x['Target']:g} "
                     f"(R:R {x['R:R']}, expectancy {x['Expectancy % / trade']}%/trade over {x['Similar bars tested']} similar bars)")
+        st.markdown(f"**Probability of profit: {x['Probability of profit %']}%**" if x.get("Probability of profit %") is not None else "**Probability of profit: n/a**")
         st.caption(f"Set-up now: {x['Set-up now']}.  Past: {x['Past dates (IST)']}")
-        st.plotly_chart(ss_now_fig(df, R["tf"], x, f"{x['Ticker']} ({R['tf']}) - current set-up with entry / SL / target"),
-                        key=f"ss_now_{i_}_{slug(x['Ticker'])}", **STRETCH)
-        st.plotly_chart(ss_hist_fig(df, R["tf"], x, R["P"]["H"]), key=f"ss_hist_{i_}_{slug(x['Ticker'])}", **STRETCH)
+        plot(ss_now_fig(df, R["tf"], x, f"{x['Ticker']} ({R['tf']}) - current set-up with entry / SL / target"),
+             f"ss_now_{i_}_{slug(x['Ticker'])}")
+        plot(ss_hist_fig(df, R["tf"], x, R["P"]["H"]), f"ss_hist_{i_}_{slug(x['Ticker'])}")
 
     if watch and idxs:
         def watch_panel():
