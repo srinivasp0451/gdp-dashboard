@@ -2000,14 +2000,19 @@ SL_MODES = ["Custom points", "Fixed percentage", "Trailing SL (points)", "Curren
             "Risk reward (SL = points)", "Strategy based exit (opposite signal)", "Reverse EMA crossover",
             "Step trail (n / l / k)", "Trailing profit stepwise (₹)", "Activated SL (after n points in favour)",
             "Chandelier exit (ATR trail from extreme)", "Supertrend trailing SL", "Parabolic SAR trailing SL",
-            "Breakeven + R-multiple ladder", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)", "ATR SL + time stop"]
+            "Breakeven + R-multiple ladder", "EMA trailing SL", "Structure SL (pivot ± ATR buffer)", "ATR SL + time stop",
+            "Custom money SL (₹ loss on the position)", "Trailing money SL (₹ behind best price)"]
 TG_MODES = ["Custom points", "Fixed percentage", "Trailing target (display only)", "Current candle low/high",
             "Previous candle low/high", "Trailing current candle low/high", "Trailing previous candle low/high",
             "Trailing current swing low/high", "Trailing previous swing low/high", "ATR based target",
             "Risk reward", "Strategy based exit (opposite signal)", "Reverse EMA crossover",
             "Structure target (next pivot level)", "Fibonacci extension target", "Pivot point target (prev-day R1/S1)",
             "Previous day high/low target", "Adaptive ATR target (ADX scaled)", "Bollinger opposite-band target",
-            "Profit give-back (peak retrace %)", "Trailing profit target stepwise (₹, display only)", "No target"]
+            "Profit give-back (peak retrace %)", "Trailing profit target stepwise (₹, display only)", "No target",
+            "Custom money target (₹ profit on the position)", "Trailing money target (₹ ahead of best price, display only)"]
+MONEY_SL_C, MONEY_SL_T = SL_MODES[-2], SL_MODES[-1]
+MONEY_TG_C, MONEY_TG_T = TG_MODES[-2], TG_MODES[-1]
+MONEY_SL, MONEY_TG = {MONEY_SL_C, MONEY_SL_T}, {MONEY_TG_C, MONEY_TG_T}
 ACT_SL = "Activated SL (after n points in favour)"
 ASL_KINDS = ["Custom SL (fixed distance)", "Stepwise SL", "Trailing SL"]
 TP_SL, TP_TG = "Trailing profit stepwise (₹)", "Trailing profit target stepwise (₹, display only)"
@@ -2071,7 +2076,12 @@ def _is_ref(mode):
     return "candle" in m or "swing" in m
 
 
-def init_sl(cfg, side, entry, X, i):
+def money_pts(money, qty):
+    """₹ on the whole position -> price points (points = ₹ ÷ quantity)."""
+    return float(money) / max(float(qty or 1.0), 1e-9)
+
+
+def init_sl(cfg, side, entry, X, i, qty=None):
     """-> (sl, ok).  ok=False: the chosen SL type cannot be computed and the SL-points fallback is disabled."""
     m = cfg["sl_mode"]
     if m in EXIT_MODES:
@@ -2080,6 +2090,8 @@ def init_sl(cfg, side, entry, X, i):
     d = None
     if m in POINT_SL_MODES:
         d = cfg["sl_pts"]
+    elif m in MONEY_SL:
+        d = money_pts(cfg["sl_money"], cfg["qty"] if qty is None else qty)
     elif m == "Fixed percentage":
         d = entry * cfg["sl_pct"] / 100
     elif m in ("ATR based SL", "Breakeven + R-multiple ladder", "ATR SL + time stop"):
@@ -2119,7 +2131,7 @@ def init_sl(cfg, side, entry, X, i):
     return entry - side * d, True
 
 
-def init_tgt(cfg, side, entry, sl, X, i):
+def init_tgt(cfg, side, entry, sl, X, i, qty=None):
     """-> (target, display_only).  Types that cannot be computed use the target-points fallback only if enabled."""
     m = cfg["tg_mode"]
     if m in EXIT_MODES or m in ("No target", "Profit give-back (peak retrace %)"):
@@ -2134,6 +2146,8 @@ def init_tgt(cfg, side, entry, sl, X, i):
         return entry * (1 + side * cfg["tg_pct"] / 100), False
     if m == "Trailing target (display only)":
         return entry + side * cfg["tg_pts"], True
+    if m in MONEY_TG:                   # ₹ profit on the whole position -> points = ₹ ÷ quantity
+        return entry + side * money_pts(cfg["tg_money"], cfg["qty"] if qty is None else qty), (m == MONEY_TG_T)
     if m == TP_TG:                      # first profit target = one step (in ₹ on the position quantity); it shifts, never exits
         return entry + side * cfg["tp_step"] / max(float(cfg["qty"]), 1.0), True
     if m == "ATR based target":
@@ -2173,7 +2187,8 @@ def init_tgt(cfg, side, entry, sl, X, i):
 
 def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
     """Returns None when the selected SL type cannot be computed (and the points fallback is off) -> trade skipped."""
-    sl, ok = init_sl(cfg, side, entry, X, i_sig)
+    q = cfg["qty"] if qty is None else qty
+    sl, ok = init_sl(cfg, side, entry, X, i_sig, q)
     ss = getattr(X, "strat_sl", None)
     own = ss is not None and i_sig < len(ss) and np.isfinite(ss[i_sig]) and (entry - ss[i_sig]) * side > 0
     if own:                                    # strategy-defined SL with an automatic 1:R target
@@ -2182,13 +2197,12 @@ def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
         return None
     if cfg.get("prem_native") and sl is not None and sl <= 0.05 and side == 1:     # option premium can't go below zero: SL wider than the premium
         sl = 0.05
-    tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig)
+    tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig, q)
     if own:
         tg, disp = entry + side * float(X.strat_rr or 2.0) * abs(entry - sl), False
     i = i_sig
     a = _atr_at(cfg, X, i)
     R = abs(entry - sl) if sl is not None else (a or cfg["sl_pts"])
-    q = cfg["qty"] if qty is None else qty
     gb = (cfg["gb_act"] * a, cfg["gb_pct"]) if (cfg["tg_mode"] == "Profit give-back (peak retrace %)" and a) else None
     return {"side": int(side), "entry": float(entry), "sl": sl, "tgt": tg, "init_sl": sl, "init_tgt": tg,
             "tgt_disp": disp, "hi": float(entry), "lo": float(entry), "t_entry": t_entry,
@@ -2296,6 +2310,12 @@ def price_trails(p, hi, lo, cfg):
                 _raise(p, p["entry"])           # break-even after +1R
     if cfg["tg_mode"] == "Trailing target (display only)":
         p["tgt"] = ext + s * cfg["tg_pts"]
+    if m == MONEY_SL_T or cfg["tg_mode"] == MONEY_TG_T:
+        q_ = float(sum(x[1] for x in pos_legs(p))) or 1.0          # current total quantity (includes scale-in adds)
+        if m == MONEY_SL_T:
+            _raise(p, ext - s * money_pts(cfg["sl_money"], q_))
+        if cfg["tg_mode"] == MONEY_TG_T:
+            p["tgt"], p["tgt_disp"] = ext + s * money_pts(cfg["tg_money"], q_), True
     if m == TP_SL or cfg["tg_mode"] == TP_TG:
         profit_trails(p, ext, cfg)
     if m == ACT_SL:
@@ -2950,6 +2970,49 @@ def dhan_add_order(cfg, info, qty, spot):
 
 
 # ----------------------------------------------------------------------------
+# Sound alerts (checkbox in the sidebar, OFF by default)
+# ----------------------------------------------------------------------------
+ALERT_SEQ = {   # (frequency Hz, start s, duration s) per alert kind
+    "entry": [(660, 0.0, 0.16), (880, 0.2, 0.28)],
+    "target": [(880, 0.0, 0.14), (1100, 0.18, 0.14), (1320, 0.36, 0.32)],
+    "sl": [(330, 0.0, 0.3), (247, 0.36, 0.45)],
+    "scan": [(784, 0.0, 0.12), (988, 0.15, 0.12), (784, 0.30, 0.12), (988, 0.45, 0.22)],
+    "level": [(900, 0.0, 0.2), (900, 0.3, 0.2), (1200, 0.6, 0.25)],
+}
+
+
+def alert_push(kind, msg, force=False):
+    """Queue a beep + toast. Does nothing unless the sidebar '🔔 Sound alerts' box is ticked (or force=True)."""
+    if not (force or st.session_state.get("sb_sound")):
+        return
+    st.session_state.setdefault("_alerts", []).append((kind if kind in ALERT_SEQ else "level", str(msg)))
+
+
+def alert_flush():
+    """Play everything queued (one combined sequence) and show toasts. Call at the end of any block that can raise alerts."""
+    q = st.session_state.pop("_alerts", None)
+    if not q:
+        return
+    import json
+    seq, off = [], 0.0
+    for kind, _ in q[:4]:
+        seq += [(f, round(t + off, 3), d) for f, t, d in ALERT_SEQ[kind]]
+        off += max(t + d for _, t, d in ALERT_SEQ[kind]) + 0.25
+    for kind, msg in q[:6]:
+        try:
+            st.toast(msg, icon={"entry": "🟢", "target": "🎯", "sl": "🛑", "scan": "🔁"}.get(kind, "🔔"))
+        except Exception:
+            pass
+    js = ("(function(){try{var A=window.__algoAudio||(window.__algoAudio=new (window.AudioContext||window.webkitAudioContext)());"
+          "if(A.state==='suspended'){A.resume();}var s=" + json.dumps(seq) + ";var t0=A.currentTime+0.05;"
+          "s.forEach(function(x){var o=A.createOscillator(),g=A.createGain();o.type='sine';o.frequency.value=x[0];"
+          "g.gain.setValueAtTime(0.0001,t0+x[1]);g.gain.exponentialRampToValueAtTime(0.4,t0+x[1]+0.02);"
+          "g.gain.exponentialRampToValueAtTime(0.0001,t0+x[1]+x[2]);o.connect(g);g.connect(A.destination);o.start(t0+x[1]);o.stop(t0+x[1]+x[2]+0.05);});}catch(e){}})();")
+    st.session_state["_alert_n"] = st.session_state.get("_alert_n", 0) + 1
+    st.html(f"<span style='display:none'>alert {st.session_state['_alert_n']} {time.time()}</span><script>{js}</script>", unsafe_allow_javascript=True)
+
+
+# ----------------------------------------------------------------------------
 # Notifications
 # ----------------------------------------------------------------------------
 def notify(cfg, subject, body):
@@ -3407,6 +3470,12 @@ def render_sidebar():
                 asl_step_sl = w_num("SL points behind each step", "sb_asl_stepsl", 25.0, box=c4, min_value=0.0)
             else:
                 asl_pts = w_num("SL / trailing distance (points)", "sb_asl_pts", 20.0, box=c3, min_value=0.0001)
+        sl_money = 1000.0
+        if sl_mode in MONEY_SL:
+            sl_money = w_num("SL amount (₹ on the whole position)", "sb_sl_money", 1000.0, min_value=0.01, format="%.2f")
+            st.caption(f"≈ **{sl_money / max(qty, 1):,.4g} points** at quantity {qty} (points = ₹ ÷ quantity; with scale-in the SL follows the total quantity). "
+                       + ("The loss is capped at this amount." if sl_mode == MONEY_SL_C else
+                          "Initial SL = this ₹ below entry; it then trails this ₹ behind the best price (candle high / low in back-tests, ticks live)."))
         if sl_mode == "Breakeven + R-multiple ladder":
             st.caption("Initial SL = ATR × mult (= 1R). At +1R → break-even; from +2R the SL trails 1R behind the best price.")
 
@@ -3418,6 +3487,12 @@ def render_sidebar():
         if tg_need or tg_fb:
             tg_pts = w_num("Target points" + ("" if tg_need else " (fallback)"), "sb_tg_pts", 40.0, min_value=0.0001, format="%.4f")
         tg_pct, tg_atr, tg_rr, tg_fib, gb_act, gb_pct = 2.0, 3.0, 2.0, 1.272, 1.5, 40.0
+        tg_money = 2000.0
+        if tg_mode in MONEY_TG:
+            tg_money = w_num("Target amount (₹ profit on the whole position)", "sb_tg_money", 2000.0, min_value=0.01, format="%.2f")
+            st.caption(f"≈ **{tg_money / max(qty, 1):,.4g} points** at quantity {qty}. "
+                       + ("Exits when the profit reaches this amount." if tg_mode == MONEY_TG_C else
+                          "Display only: the target keeps this ₹ ahead of the best price and never exits by itself - pair it with a trailing SL."))
         if tg_mode == "Fixed percentage":
             tg_pct = w_num("Target %", "sb_tg_pct", 2.0, min_value=0.01)
         if tg_mode == "ATR based target":
@@ -3544,6 +3619,15 @@ def render_sidebar():
                 D["limit_offset"] = w_num("Limit offset from LTP (points)", "sb_dh_off", 0.0)
             st.session_state["_dhan_cfg_preview"] = {"segment": dseg, "sym": sym}
 
+        st.subheader("Sound alerts")
+        w_chk("🔔 Play a sound when a trigger / level is reached", "sb_sound", False)
+        if st.session_state.get("sb_sound"):
+            st.caption("Beeps + a pop-up for: live entry / SL / target / exit, Zero Hero entries & exits, new short-covering hits and the price levels you "
+                       "watch in the Similar-setups tab. Browsers only allow sound after you have clicked on the page once - this checkbox click counts.")
+            if st.button("🔊 Test sound", key="sb_sound_test"):
+                alert_push("entry", "Test: entry", force=True)
+                alert_push("target", "Test: target", force=True)
+                alert_push("sl", "Test: stop-loss", force=True)
         st.subheader("Notifications")
         N = {"email_on": False, "email_from": "", "email_to": "", "email_pass": "", "email_body": "Algo trade alert",
              "smtp_host": "smtp.gmail.com", "smtp_port": 465, "wa_on": False, "wa_provider": "CallMeBot", "wa_to": "",
@@ -3577,6 +3661,7 @@ def render_sidebar():
         sl_time_n=int(sl_time), tg_fib=float(tg_fib), gb_act=float(gb_act), gb_pct=float(gb_pct), scale=SC, act=ACTV,
         xma=xma, xfast=int(xfast), xslow=int(xslow), costs_on=costs_on, brk_flat=float(brk_flat),
         brk_delivery=float(brk_del), opt_prem=float(opt_prem), opt_delta=float(opt_delta),
+        sl_money=float(sl_money), tg_money=float(tg_money),
         asl_n=float(asl_n), asl_kind=asl_kind, asl_pts=float(asl_pts), asl_step=float(asl_step), asl_step_sl=float(asl_step_sl),
         tp_step=float(tp_step), tp_conv=bool(tp_conv), tp_n=float(tp_n), tp_l=float(tp_l), tp_k=float(tp_k),
         dhan_orders=dhan_orders, dhan=D, notif=N)
@@ -3694,6 +3779,10 @@ def cfg_summary(cfg):
     sl = cfg["sl_mode"] + (f" (initial {cfg['sl_pts']:g} pts)" if cfg["sl_mode"] == TP_SL else f" ({cfg['sl_pts']:g} pts)" if cfg["sl_mode"] in ("Custom points", "Trailing SL (points)", "Risk reward (SL = points)") else "")
     tg = cfg["tg_mode"] + (f" ({cfg['tg_pts']:g} pts)" if cfg["tg_mode"] == "Custom points" else
                            f" (1:{cfg['tg_rr']:g})" if cfg["tg_mode"] == "Risk reward" else "")
+    if cfg["sl_mode"] in MONEY_SL:
+        sl += f" (₹{cfg['sl_money']:g} ≈ {money_pts(cfg['sl_money'], cfg['qty']):.4g} pts)"
+    if cfg["tg_mode"] in MONEY_TG:
+        tg += f" (₹{cfg['tg_money']:g} ≈ {money_pts(cfg['tg_money'], cfg['qty']):.4g} pts)"
     if cfg["sl_mode"] == ACT_SL:
         sl += f" (n={cfg['asl_n']:g} → {cfg['asl_kind'].split(' (')[0]})"
     if TP_SL in (cfg["sl_mode"], cfg["tg_mode"]):
@@ -3740,6 +3829,220 @@ def run_backtest(cfg):
             "extras": ex, "cfg": cfg, "bars": len(df) - start, "warm": start}
 
 
+# ----------------------------------------------------------------------------
+# Backtesting tab: "Optimize SL & targets" for the current strategy
+# ----------------------------------------------------------------------------
+BT_OBJ = ["Net PnL", "Profit factor", "Expectancy per trade", "Return ÷ max drawdown", "Accuracy %", "Sharpe ratio"]
+BT_SL_DEFAULT = ["Custom points", "ATR based SL", "Fixed percentage", "Chandelier exit (ATR trail from extreme)", "Trailing previous swing low/high",
+                 "Trailing previous candle low/high", "Breakeven + R-multiple ladder", MONEY_SL_C]
+BT_TG_DEFAULT = ["Custom points", "ATR based target", "Risk reward", "Fixed percentage", "Structure target (next pivot level)", MONEY_TG_C, "No target"]
+
+
+def bt_score(m, obj):
+    if m["Total trades"] == 0:
+        return -1e18
+    if obj == "Net PnL":
+        return m["PnL after charges"]
+    if obj == "Profit factor":
+        return min(float(m["Profit factor"]), 10.0) + 1e-9 * m["PnL after charges"]
+    if obj == "Expectancy per trade":
+        return m["Expectancy"]
+    if obj.startswith("Return"):
+        return m["PnL after charges"] / m["Max drawdown"] if m["Max drawdown"] > 0 else m["PnL after charges"]
+    if obj.startswith("Accuracy"):
+        return m["Accuracy %"] + 1e-6 * m["Net points"]
+    return m["Sharpe ratio"]
+
+
+def bt_excursions(X, sig, start, hold=40):
+    """Per signal, from the candles: (max favourable, max adverse before that peak) excursion in points.
+    Entry = next candle open; horizon = next signal or `hold` candles."""
+    n = X.n
+    idx = np.flatnonzero(sig[:n - 1])
+    idx = idx[idx >= start]
+    out = []
+    for j, i in enumerate(idx):
+        side, e = int(sig[i]), X.o[i + 1]
+        end = min(n, i + 1 + hold)
+        if j + 1 < len(idx):
+            end = min(end, int(idx[j + 1]) + 1)
+        if end <= i + 1:
+            continue
+        h, l = X.h[i + 1:end], X.l[i + 1:end]
+        if side == 1:
+            k = int(np.argmax(h))
+            out.append((max(h[k] - e, 0.0), max(e - l[:k + 1].min(), 0.0)))
+        else:
+            k = int(np.argmin(l))
+            out.append((max(e - l[k], 0.0), max(h[:k + 1].max() - e, 0.0)))
+    return np.array(out, float).reshape(-1, 2)
+
+
+def bt_optimize(cfg, P, prog):
+    import itertools
+    df, _ex, start, msg = load_for(cfg)
+    if df is None:
+        return {"error": msg}
+    X = Ctx(df, cfg["tf"], cfg["swing_k"])
+    sig, info, gap, px = build_signals(X, cfg, start)
+    n = X.n
+    if int((sig[start:] != 0).sum()) < 3:
+        return {"error": "the strategy produced fewer than 3 signals in this period - nothing to optimise"}
+    a = X.atr(14)[start:]
+    atr = float(np.nanmedian(a)) if np.isfinite(a).any() else float(np.nanmedian(X.h - X.l))
+    exc = bt_excursions(X, sig, start, int(P["hold"]))
+    q = max(float(cfg["qty"]), 1.0)
+    split_i = start + int((n - start) * (1 - P["oos"] / 100.0)) if P["oos"] > 0 else n
+    t_split = fmt_ts(X.t[min(split_i, n - 1)]) if P["oos"] > 0 else None
+    # ---- candle-derived grids (points) ----------------------------------------------------------------
+    note = ""
+    if len(exc) >= 5:
+        mfe, mae = exc[:, 0], exc[:, 1]
+        sl_seed = np.percentile(mae, [35, 50, 65, 80, 90])
+        tg_seed = np.percentile(mfe, [25, 40, 55, 70, 85])
+        note = (f"From {len(exc)} signals on these candles: median adverse move before the peak {np.median(mae):.4g} pts, median favourable move "
+                f"{np.median(mfe):.4g} pts (ATR {atr:.4g}) → SL / target grids are seeded from these percentiles plus ATR multiples.")
+    else:
+        sl_seed, tg_seed = np.array([]), np.array([])
+    sl_pts_grid = sorted({sig4(v) for v in list(sl_seed) + [atr * m for m in (0.5, 1, 1.5, 2, 3)] if v > 0})
+    tg_pts_grid = sorted({sig4(v) for v in list(tg_seed) + [atr * m for m in (1, 2, 3, 4, 6)] if v > 0})
+    sl_tab, tg_tab = dict(OPT_SL), dict(OPT_TG)
+    sl_tab["Custom points"] = ("sl_pts", "sb_sl_pts", sl_pts_grid)
+    tg_tab["Custom points"] = ("tg_pts", "sb_tg_pts", tg_pts_grid)
+    sl_tab[MONEY_SL_C] = ("sl_money", "sb_sl_money", [sig4(v * q) for v in sl_pts_grid])
+    tg_tab[MONEY_TG_C] = ("tg_money", "sb_tg_money", [sig4(v * q) for v in tg_pts_grid])
+    pairs = []
+    for sm in P["sl_types"]:
+        for tm in P["tg_types"]:
+            gs, gt = opt_grid(sl_tab, sm, atr, q), opt_grid(tg_tab, tm, atr, q)
+            combos = [(a_, b_) for a_ in gs for b_ in gt]
+            pairs.append([(sm, tm, a_, b_) for a_, b_ in opt_sample(combos, int(P["pair_cap"]))])
+    order = [c for grp in itertools.zip_longest(*pairs) for c in grp if c is not None][: int(P["max_combos"])]
+
+    def run(c2):
+        tr = pd.DataFrame(simulate(X, sig, start, c2, px))
+        if not len(tr):
+            return tr, compute_metrics(tr), compute_metrics(tr), compute_metrics(tr)
+        if t_split:
+            a_, b_ = tr[tr["Entry Time (IST)"] < t_split], tr[tr["Entry Time (IST)"] >= t_split]
+        else:
+            a_, b_ = tr, tr.iloc[0:0]
+        return tr, compute_metrics(a_), compute_metrics(b_), compute_metrics(tr)
+    _, b_tr, b_te, b_all = run(cfg)
+    base = {"train": b_tr, "test": b_te, "all": b_all}
+    rows, t0, done, stopped = [], time.time(), 0, False
+    for sm, tm, (cs, ws, ds), (ct, wt, dt) in order:
+        if time.time() - t0 > P["budget"]:
+            stopped = True
+            break
+        done += 1
+        if done % 5 == 0:
+            prog.progress(min(done / max(len(order), 1), 1.0), text=f"{done}/{len(order)} combinations · best so far…")
+        try:
+            tr, m_tr, m_te, m_all = run({**cfg, "sl_mode": sm, "tg_mode": tm, **cs, **ct})
+        except Exception:
+            continue
+        if m_all["Total trades"] < P["min_tr"]:
+            continue
+        sc = bt_score(m_tr if t_split else m_all, P["obj"])
+        rows.append({"Score": sc, "SL type": sm, "SL param": ds, "Target type": tm, "Target param": dt,
+                     "Trades": m_all["Total trades"], "Accuracy %": m_all["Accuracy %"], "Net PnL": m_all["PnL after charges"],
+                     "Profit factor": m_all["Profit factor"], "Max DD": m_all["Max drawdown"], "Expectancy": m_all["Expectancy"],
+                     "Train Net PnL": m_tr["PnL after charges"], "Train PF": m_tr["Profit factor"], "Train trades": m_tr["Total trades"],
+                     "Test Net PnL": m_te["PnL after charges"] if t_split else None, "Test PF": m_te["Profit factor"] if t_split else None,
+                     "Test trades": m_te["Total trades"] if t_split else None, "Test accuracy %": m_te["Accuracy %"] if t_split else None,
+                     "_ov": {"sb_sl_mode": sm, "sb_tg_mode": tm, **ws, **wt}, "_m": m_all, "_mte": m_te})
+    rows.sort(key=lambda r_: -r_["Score"])
+    top = rows[: int(P["top"])]
+    for i_, r_ in enumerate(top, 1):
+        r_["Rank"] = i_
+        if t_split:
+            ok = r_["Train Net PnL"] > 0 and r_["Test trades"] >= 3 and r_["Test Net PnL"] > 0 and (r_["Test PF"] or 0) >= 1.0
+            r_["Out-of-sample"] = "✅ profitable on unseen candles" if ok else ("⚠ weak / too few unseen trades")
+    return {"rows": top, "tested": done, "planned": len(order), "stopped": stopped, "base": base, "note": note, "t_split": t_split, "obj": P["obj"],
+            "own_sl": getattr(X, "strat_sl", None) is not None, "bars": n - start, "atr": atr, "sym": cfg["sym"], "qty": q,
+            "ts": datetime.now().strftime("%H:%M:%S")}
+
+
+def apply_bt_opt(i):
+    R = st.session_state.get("bt_opt") or {}
+    rows = R.get("rows") or []
+    if i >= len(rows):
+        return
+    r = rows[i]
+    for k, v in r["_ov"].items():
+        st.session_state[k] = v
+    st.session_state["_applied_msg"] = (f"Applied to sidebar: SL {r['SL type']} {r['SL param']} / Target {r['Target type']} {r['Target param']} "
+                                        f"(optimised on {R['sym']}). Run the backtest again to confirm.")
+
+
+def bt_optimizer_ui(cfg):
+    with st.expander("🎯 Optimize SL & target for this strategy (looks at the candles' OHLC, then applies the best to the sidebar)"):
+        if cfg["strategy"] == STRADDLE:
+            st.info("Not available for the straddle / strangle (premium model) - use its SL / target types in the sidebar directly.")
+            return
+        st.caption("Keeps your strategy, entry filters, costs and quantity. For every signal it measures from the candles how far price ran in favour and against "
+                   "you (OHLC), seeds SL / target grids from those distances (plus ATR multiples) and back-tests many SL × target types - points, %, ATR, "
+                   "candle / swing trails, ₹ amounts, pivots… with the same engine (next-open entry, SL before target). Turn on the hold-out to see whether the "
+                   "winner also works on candles it was **not** optimised on.")
+        a = st.columns(4)
+        obj = a[0].selectbox("Optimise for", BT_OBJ, key="bo_obj")
+        min_tr = int(a[1].number_input("Min trades", min_value=1, value=20, step=5, key="bo_mintr"))
+        oos = int(a[2].number_input("Hold-out: last % of candles (0 = off)", min_value=0, max_value=60, value=30, step=5, key="bo_oos"))
+        hold = int(a[3].number_input("Max candles a trade is measured for", min_value=3, value=40, step=5, key="bo_hold"))
+        b = st.columns(4)
+        sl_types = b[0].multiselect("SL types to try", [m_ for m_ in OPT_SL if m_ not in EXIT_MODES], default=BT_SL_DEFAULT, key="bo_sl")
+        tg_types = b[1].multiselect("Target types to try", [m_ for m_ in OPT_TG if m_ not in EXIT_MODES], default=BT_TG_DEFAULT, key="bo_tg")
+        pair_cap = int(b[2].number_input("Max combos per SL × target pair", min_value=1, value=20, step=2, key="bo_pc"))
+        max_combos = int(b[3].number_input("Max combinations in total", min_value=10, value=500, step=50, key="bo_mc"))
+        c = st.columns(3)
+        budget = int(c[0].number_input("Time budget (s)", min_value=10, value=120, step=10, key="bo_budget"))
+        top = int(c[1].number_input("Rows to show", min_value=3, value=15, step=1, key="bo_top"))
+        if st.button("🚀 Find better SL & targets", type="primary", key="bo_run", disabled=not (sl_types and tg_types)):
+            P = dict(obj=obj, min_tr=min_tr, oos=oos, hold=hold, sl_types=sl_types, tg_types=tg_types, pair_cap=pair_cap, max_combos=max_combos,
+                     budget=budget, top=top)
+            prog = st.progress(0.0, text="Loading candles and measuring excursions…")
+            st.session_state["bt_opt"] = bt_optimize(copy.deepcopy(cfg), P, prog)
+            prog.empty()
+        R = st.session_state.get("bt_opt")
+        if not R:
+            return
+        if "error" in R:
+            st.error(R["error"])
+            return
+        st.markdown(f"**{R['sym']}** · {R['bars']} candles · {R['tested']} of {R['planned']} combinations tested" + (" (time budget reached)" if R["stopped"] else "")
+                    + f" · ranked by **{R['obj']}**" + (f" on candles before {R['t_split'][:16]} (rest held out)" if R["t_split"] else "") + f" · {R['ts']}")
+        if R["note"]:
+            st.caption(R["note"])
+        if R["own_sl"]:
+            st.warning("This strategy supplies its own SL (and an automatic target), which overrides the SL / target type - the results will look alike.")
+        if not R["rows"]:
+            st.info("No combination reached the minimum number of trades - lower 'Min trades' or widen the period.")
+            return
+        bm, bt_ = R["base"]["all"], R["base"]["test"]
+        best = R["rows"][0]
+        cmp = pd.DataFrame([
+            {"": "Current sidebar SL / target", "Trades": bm["Total trades"], "Accuracy %": bm["Accuracy %"], "Net PnL": bm["PnL after charges"],
+             "Profit factor": bm["Profit factor"], "Max DD": bm["Max drawdown"], "Expectancy": bm["Expectancy"],
+             "Test Net PnL": bt_["PnL after charges"] if R["t_split"] else None},
+            {"": f"Best found ({best['SL type']} {best['SL param']} / {best['Target type']} {best['Target param']})", "Trades": best["Trades"],
+             "Accuracy %": best["Accuracy %"], "Net PnL": best["Net PnL"], "Profit factor": best["Profit factor"], "Max DD": best["Max DD"],
+             "Expectancy": best["Expectancy"], "Test Net PnL": best["Test Net PnL"]}])
+        st.dataframe(style_pnl(cmp, ["Net PnL", "Expectancy", "Test Net PnL"]), hide_index=True, **STRETCH)
+        cols = ["Rank", "SL type", "SL param", "Target type", "Target param", "Trades", "Accuracy %", "Net PnL", "Profit factor", "Max DD", "Expectancy"]
+        if R["t_split"]:
+            cols += ["Train Net PnL", "Test Net PnL", "Test PF", "Test trades", "Test accuracy %", "Out-of-sample"]
+        tbl = pd.DataFrame([{k_: r_.get(k_) for k_ in cols} for r_ in R["rows"]])
+        st.dataframe(style_pnl(tbl, ["Net PnL", "Expectancy", "Train Net PnL", "Test Net PnL"]), hide_index=True, **STRETCH)
+        downloads(tbl, "sl_target_optimisation", "bo_dl")
+        labels = {i_: f"#{r_['Rank']}  SL {r_['SL type']} {r_['SL param']} / Target {r_['Target type']} {r_['Target param']}" for i_, r_ in enumerate(R["rows"])}
+        p1, p2 = st.columns([3, 1])
+        pick = p1.selectbox("Apply to sidebar", list(labels), format_func=lambda i_: labels[i_], key="bo_pick")
+        p2.button("⬅ Apply to sidebar", on_click=apply_bt_opt, args=(int(pick),), key="bo_apply")
+        st.caption("Past results are not a promise: prefer a combination that is also profitable in the hold-out (✅) and has enough trades. "
+                   "Costs, quantity and filters from the sidebar are included; slippage is not.")
+
+
 def tab_backtest(cfg):
     st.subheader("🧪 Backtesting")
     st.dataframe(pd.DataFrame([cfg_summary(cfg)]), hide_index=True, **STRETCH)
@@ -3752,6 +4055,7 @@ def tab_backtest(cfg):
     if st.button("▶ Run backtest", type="primary", key="bt_run"):
         with st.spinner("Fetching data (0.3 s throttled) and testing…"):
             st.session_state["bt"] = run_backtest(copy.deepcopy(cfg))
+    bt_optimizer_ui(cfg)
     r = st.session_state.get("bt")
     if not r:
         return
@@ -3864,6 +4168,9 @@ def close_position(L, price, reason, slot="pos"):
     if not live_positions(L) and cfg["sp"].get(cfg["strategy"], {}).get("repeat"):
         L["fired"] = False
     logmsg(L, f"EXIT {rec['Recommendation']} @ {rec['Exit Price']} ({reason}) pts={rec['Points']} net={rec['Net PnL']}")
+    _rs = str(reason).lower()
+    alert_push("sl" if ("sl" in _rs or "stop" in _rs) else "target" if "target" in _rs or "tgt" in _rs else "level",
+               f"EXIT {cfg['sym']} - {reason} @ {rec['Exit Price']} (net {rec['Net PnL']})")
     for m in notify(cfg, f"EXIT {cfg['sym']} - {reason}", f"{rec['Recommendation']} entry {rec['Entry Price']} exit {rec['Exit Price']} "
                                                           f"points {rec['Points']} net PnL {rec['Net PnL']}"):
         logmsg(L, m)
@@ -3997,6 +4304,7 @@ def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos", leg=None):
     L[slot] = pos
     lab = f"BUY {leg} {L['st']['K'][leg]:g}" if leg else reco(side, cfg["segment"])
     logmsg(L, f"ENTRY {lab} @ {pos['entry']:.4f} SL={pos['sl']} TGT={pos['tgt']}" + (f"  (spot {spot:.2f})" if leg else ""))
+    alert_push("entry", f"ENTRY {cfg['sym']} {lab} @ {pos['entry']} (SL {pos['sl']}, target {pos['tgt']})")
     for m in notify(cfg, f"ENTRY {cfg['sym']} {lab}", f"price {pos['entry']} SL {pos['sl']} target {pos['tgt']}"):
         logmsg(L, m)
 
@@ -4147,6 +4455,7 @@ def live_panel():
             live_tick(L)
         except Exception as e:  # noqa
             L["err"] = f"{type(e).__name__}: {e}"
+    alert_flush()
     poss, ltp, pos = live_positions(L), L["ltp"], L["pos"]
     is_st = bool(cfg and cfg["strategy"] == STRADDLE)
     if L["running"] and poss:
@@ -4386,6 +4695,7 @@ OPT_SL = {
     "EMA trailing SL": ("sl_ema_len", "sb_sl_ema", [9, 21, 50]),
     "Structure SL (pivot ± ATR buffer)": ("sl_buf", "sb_sl_buf", [0.25, 0.5, 1.0]),
     "ATR SL + time stop": ("sl_atr_mult", "sb_sl_atr", [1.5, 2.0, 3.0]),
+    MONEY_SL_C: ("sl_money", "sb_sl_money", lambda a, q: [a * q * m for m in (0.5, 1, 1.5, 2, 3)]),
 }
 OPT_TG = {
     "Custom points": ("tg_pts", "sb_tg_pts", lambda a: [a * m for m in (1, 2, 3, 4, 6)]),
@@ -4400,15 +4710,20 @@ OPT_TG = {
     "Pivot point target (prev-day R1/S1)": None, "Previous day high/low target": None,
     "Adaptive ATR target (ADX scaled)": None, "Bollinger opposite-band target": None,
     "Profit give-back (peak retrace %)": ("gb_pct", "sb_gb_pct", [25.0, 40.0, 60.0]), "No target": None,
+    MONEY_TG_C: ("tg_money", "sb_tg_money", lambda a, q: [a * q * m for m in (1, 2, 3, 4, 6)]),
 }
 
 
-def opt_grid(table, mode, atr):
+def opt_grid(table, mode, atr, qty=1.0):
     spec = table[mode]
     if spec is None:
         return [({}, {}, "")]
     ck, wk, vals = spec
-    vals = vals(atr) if callable(vals) else vals
+    if callable(vals):
+        try:
+            vals = vals(atr, qty)
+        except TypeError:
+            vals = vals(atr)
     out, seen = [], set()
     for v in vals:
         v = sig4(v)
@@ -4563,8 +4878,8 @@ def tab_optimize(cfg):
                             pass
                     gen = []
                     for sm, tm in gen_pairs:
-                        gs = opt_grid(OPT_SL, sm, atr)
-                        gt = [({"tg_rr": float(rr_t)}, {"sb_tg_rr": float(rr_t)}, f"{rr_t:g}")] if rr_only else opt_grid(OPT_TG, tm, atr)
+                        gs = opt_grid(OPT_SL, sm, atr, cfg["qty"])
+                        gt = [({"tg_rr": float(rr_t)}, {"sb_tg_rr": float(rr_t)}, f"{rr_t:g}")] if rr_only else opt_grid(OPT_TG, tm, atr, cfg["qty"])
                         combos = opt_sample([(a_, b_) for a_ in gs for b_ in gt], int(pair_cap))
                         for (cs, ws, ds), (ct, wt, dt) in combos:
                             c2_ = {**cc, "sl_mode": sm, "tg_mode": tm, **cs, **ct}
@@ -7163,6 +7478,12 @@ def tab_scv(cfg):
             return
         tbl = R["tbl"]
         hits = tbl[tbl["Match"]] if "Match" in tbl else tbl
+        _now = set(hits["Ticker"]) if len(hits) else set()
+        _new = _now - st.session_state.get("_scv_seen", set()) if R.get("ts") != st.session_state.get("_scv_ts") else set()
+        st.session_state["_scv_seen"], st.session_state["_scv_ts"] = _now, R.get("ts")
+        if _new:
+            alert_push("scan", "Short covering: " + ", ".join(sorted(_new)[:8]))
+        alert_flush()
         st.markdown(f"**{len(hits)} of {len(tbl)} tickers show short covering** · {R['tf']} · updated {R['ts']}")
         shown = tbl if show_rows else hits
         if len(shown):
@@ -7360,6 +7681,7 @@ def zh_step(cfg, sym, sid, seg, expiry, P, enabled, need, ordp):
         if why or z.get("flatten"):
             zh_close(z, p, px, why or "Stopped", now, cfg, ordp["dhan"], cfg["creds"])
             z["pos"].remove(p)
+            alert_push("sl" if why == "SL" else "target" if why == "Target" else "level", f"Zero Hero EXIT {p['strike']:g} {p['side']} - {why or 'Stopped'} @ {px:g}")
     z["flatten"] = False
     hist = z["hist"]
     stp_ = float(np.median(np.diff(np.sort(cur["strike"].unique())))) if cur["strike"].nunique() > 1 else 1.0
@@ -7384,6 +7706,7 @@ def zh_step(cfg, sym, sid, seg, expiry, P, enabled, need, ordp):
                        "tg": e * ordp["tg_x"], "t_in": now.strftime("%H:%M:%S"), "why": r.which, "secid": r.secid,
                        "seg": "BSE_FNO" if index_name(sym) == "SENSEX" else "NSE_FNO"}
                 z["pos"].append(pos)
+                alert_push("entry", f"Zero Hero ENTRY BUY {r.strike:g} {r.side} @ {e:g}")
                 z.setdefault("cool", {})[(r.strike, r.side)] = now
                 if ordp["dhan"] and r.secid:
                     res = dhan_place({"creds": cfg["creds"]}, r.secid, pos["seg"], "BUY", pos["qty"], "MARKET", "INTRADAY")
@@ -7472,6 +7795,7 @@ def tab_zerohero(cfg):
             zh_step(cfg, sym, sid, seg, expiry, P, en, int(need), ordp)
         elif z.get("flatten") and z["pos"]:
             zh_step(cfg, sym, sid, seg, expiry, P, en, int(need), ordp)
+        alert_flush()
         if z["msg"] and z["msg"] != "started":
             st.error(z["msg"])
         u = z.get("und")
@@ -7609,15 +7933,38 @@ def period_return(df, per, last_ts=None):
     return (b / a - 1) * 100 if a else None, a, b
 
 
-def fx_heat(z, xs, ys, title, h=None):
+def period_return_full(df, per):
+    """Like period_return but also gives start/end timestamps and the absolute point change (None if the data does not reach back that far)."""
+    if df is None or len(df) < 2:
+        return None
+    last = df.index[-1]
+    cut = last - pd.Timedelta(days=period_days(per))
+    if df.index[0] > cut + pd.Timedelta(days=max(2, period_days(per) * 0.05)):
+        return None
+    i = max(int(df.index.searchsorted(cut, side="right")) - 1, 0)
+    a_, b_ = float(df["close"].iloc[i]), float(df["close"].iloc[-1])
+    return {"t0": df.index[i], "t1": last, "p0": a_, "p1": b_, "pts": b_ - a_, "pct": (b_ / a_ - 1) * 100 if a_ else None}
+
+
+def fx_heat(z, xs, ys, title, h=None, width_px=950):
+    """Return heat-map. Text size / format adapt to the cell width so the numbers never overlap; hover always shows the exact value."""
     arr = np.array([[np.nan if v is None else v for v in r] for r in z], float)
-    lim = np.nanmax(np.abs(arr)) if np.isfinite(arr).any() else 1.0
-    txt = [[("" if not np.isfinite(v) else f"{v:+.1f}%") for v in r] for r in arr]
-    fig = go.Figure(go.Heatmap(z=arr, x=xs, y=ys, colorscale=[[0, "#c62828"], [0.5, "#2b2f3a"], [1, "#1b8f4c"]], zmid=0, zmin=-lim, zmax=lim, text=txt,
-                               texttemplate="%{text}", textfont=dict(color="#ffffff", size=12), hoverongaps=False, colorbar=dict(title="%")))
+    lim = float(np.nanmax(np.abs(arr))) if np.isfinite(arr).any() else 1.0
+    lim = lim or 1.0
+    nc, nr = len(xs), len(ys)
+    cell = width_px / max(nc, 1)
+    size = 13 if cell >= 78 else 12 if cell >= 62 else 10 if cell >= 48 else 8 if cell >= 38 else 0
+    dec = 2 if lim < 1 else 1
+    fmt_ = ("{:+." + str(dec) + "f}%") if cell >= 62 else "{:+.0f}" if (cell < 44 and lim >= 10) else ("{:+." + str(dec) + "f}")
+    txt = [[("" if (not np.isfinite(v) or size == 0) else fmt_.format(v)) for v in r] for r in arr]
+    fig = go.Figure(go.Heatmap(z=arr, x=[str(x_) for x_ in xs], y=[str(y_) for y_ in ys], xgap=2, ygap=2,
+                               colorscale=[[0, "#c62828"], [0.5, "#2b2f3a"], [1, "#1b8f4c"]], zmid=0, zmin=-lim, zmax=lim, text=txt,
+                               texttemplate="%{text}", textfont=dict(color="#ffffff", size=max(size, 8)), hoverongaps=False,
+                               hovertemplate="%{y} · %{x}<br><b>%{z:+.2f}%</b><extra></extra>", colorbar=dict(title="%")))
     fig.update_layout(title=dict(text=title, x=0.01), template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
-                      height=h or max(260, 56 * len(ys) + 140), margin=dict(l=10, r=10, t=50, b=10))
-    fig.update_yaxes(autorange="reversed")
+                      height=h or int(max(300, 34 * nr + 140)), margin=dict(l=10, r=10, t=50, b=10))
+    fig.update_yaxes(autorange="reversed", type="category", automargin=True)
+    fig.update_xaxes(type="category", side="top", automargin=True)
     return brighten(fig)
 
 
@@ -7647,10 +7994,9 @@ def tab_currency(cfg):
                "result is what an investor holding that currency experienced. Ratio / difference tickers are shown unconverted.")
     syms = ticker_multi("fx", default=[], custom_default=cfg["sym"])
     st.button("Use sidebar ticker", on_click=lambda s_: st.session_state.update({"fx_custom": s_}), args=(cfg["sym"],), key="fx_use_sb")
-    a = st.columns([3, 1, 1])
-    ccys = a[0].multiselect("Currencies to compare (default INR)", FX_CCYS + ["Native"], default=["INR"], key="fx_ccys")
+    a = st.columns([3, 1])
+    ccys = a[0].multiselect("Currencies to compare with INR (INR is always included)", FX_CCYS + ["Native"], default=["USD"], key="fx_ccys")
     tf = w_sel("Timeframe", "fx_tf", TF_LIST, "1d", box=a[1])
-    show_n = w_num("Rows in OHLC table", "fx_rows", 100, box=a[2], min_value=5, step=10)
     pers = st.multiselect("Periods (returns table / heat-map)", TF_PERIODS[tf], default=[p_ for p_ in FX_PERIOD_DEFAULTS.get(tf, TF_PERIODS[tf][:3]) if p_ in TF_PERIODS[tf]],
                           key=f"fx_pers_{tf}")
     syms = [s_ for s_ in dict.fromkeys(syms)]
@@ -7680,7 +8026,7 @@ def tab_currency(cfg):
                 with cols[i % len(cols)]:
                     st.markdown(f"**{nm}**")
                     sel[nm] = ca_params(nm, CA_IND[nm][1]) if CA_IND[nm][1] else {}
-    if st.button("💱 Load & convert", type="primary", key="fx_run", disabled=not (syms and ccys and pers)):
+    if st.button("💱 Load & convert", type="primary", key="fx_run", disabled=not (syms and pers)):
         maxper = max(pers, key=period_days)
         cache, raw, conv, errs = {}, {}, {}, []
         with st.spinner("Fetching tickers and FX pairs (0.3 s throttled)…"):
@@ -7691,9 +8037,12 @@ def tab_currency(cfg):
                     continue
                 raw[s_] = df
                 nat = None if is_pair(s_) else nat_over.get(s_, native_ccy(s_))
-                for c_ in ccys:
-                    if nat is None or c_ == "Native":
-                        conv[(s_, c_)] = (df, "native", nat or "native")
+                if nat is None:
+                    conv[(s_, "native")] = (df, "native", "native")
+                    continue
+                for c_ in list(dict.fromkeys(["INR"] + list(ccys))):         # INR is always loaded as the comparison base
+                    if c_ == "Native":
+                        conv[(s_, c_)] = (df, "native", nat)
                         continue
                     d2, e = convert_df(cfg, df, nat, c_, tf, maxper, cache)
                     if d2 is None:
@@ -7709,33 +8058,83 @@ def tab_currency(cfg):
     if not D["conv"]:
         return
     tf_, pers_ = D["tf"], D["pers"]
-    st.caption(f"Showing {tf_} · periods {', '.join(pers_)}. Change tickers / currencies / timeframe and press the button again to reload; indicators and display options apply instantly.")
+    st.caption(f"Showing {tf_} · periods {', '.join(pers_)}. INR is always loaded as the base for comparison. Change tickers / currencies / timeframe and press the "
+               "button again to reload; indicators and display options apply instantly.")
+    fmt_d = (lambda t_: fmt_ts(t_)[:10]) if TF_MIN[tf_] >= 1440 else (lambda t_: fmt_ts(t_)[:16])
+    keys = list(D["conv"].keys())
+
+    def get_conv(s_, c_):
+        return D["conv"].get((s_, c_)) or D["conv"].get((s_, "native"))
     # ---- returns table ------------------------------------------------------------------------------
     rows = []
     for (s_, c_), (d2, nat, tgt) in D["conv"].items():
         d0 = D["raw"][s_]
         for p_ in pers_:
-            r2, a2, b2 = period_return(d2, p_)
-            r0, _a0, _b0 = period_return(d0, p_)
-            rows.append({"Ticker": s_, "Currency": tgt if nat != "native" else "native", "Period": p_, "Start": None if a2 is None else round(a2, 4),
-                         "End": None if b2 is None else round(b2, 4), "Return %": None if r2 is None else round(r2, 2),
-                         "Return % (native ccy)": None if r0 is None else round(r0, 2),
-                         "Currency effect %": None if (r2 is None or r0 is None) else round(r2 - r0, 2)})
-    rt = pd.DataFrame(rows)
+            f2, f0 = period_return_full(d2, p_), period_return_full(d0, p_)
+            lab_c = tgt if nat != "native" else "native"
+            if f2 is None:
+                rows.append({"Ticker": s_, "Currency": lab_c, "Period": p_})
+                continue
+            rows.append({"Ticker": s_, "Currency": lab_c, "Period": p_, "Start date": fmt_d(f2["t0"]), "End date": fmt_d(f2["t1"]),
+                         "Start price": round(f2["p0"], 4), "End price": round(f2["p1"], 4), "Return (pts)": round(f2["pts"], 4),
+                         "Return %": None if f2["pct"] is None else round(f2["pct"], 2),
+                         "Return % (native ccy)": None if f0 is None or f0["pct"] is None else round(f0["pct"], 2),
+                         "Currency effect %": None if (f0 is None or f0["pct"] is None or f2["pct"] is None) else round(f2["pct"] - f0["pct"], 2)})
+    rt = pd.DataFrame(rows).reindex(columns=["Ticker", "Currency", "Period", "Start date", "End date", "Start price", "End price", "Return (pts)", "Return %",
+                                              "Return % (native ccy)", "Currency effect %"])
     st.markdown("#### Returns by currency and period")
-    st.dataframe(style_pnl(rt, ["Return %", "Return % (native ccy)", "Currency effect %"]), hide_index=True, **STRETCH)
-    st.caption("Return = last close ÷ close at the start of the period − 1, in the shown currency. 'Currency effect' = return in that currency minus the return in the "
-               "ticker's own currency (what FX added or took away). Blank = the loaded data does not reach back that far.")
+    st.dataframe(style_pnl(rt, ["Return (pts)", "Return %", "Return % (native ccy)", "Currency effect %"]), hide_index=True, **STRETCH)
+    st.caption("Return = end close − start close (in the shown currency's points) and ÷ start close for %. Start = the candle at the beginning of the period window, "
+               "End = the latest candle. 'Currency effect' = return in that currency minus the return in the ticker's own currency. Blank = the loaded data does not reach back that far.")
     downloads(rt, f"currency_returns_{tf_}", "fx_rt_dl")
+    big = max(pers_, key=period_days)
+    # ---- INR vs selected currency comparison plots ----------------------------------------------------
+    st.markdown("#### Returns plot - INR vs selected currencies")
+    win = st.selectbox("Window for the cumulative-return lines", pers_, index=pers_.index(big), key="fx_win")
+    PAL = ["#ffffff", "#4fc3f7", "#ffd400", "#ff9f43", "#b388ff", "#69f0ae", "#ff6e9c", "#80cbc4"]
+    for s_ in D["syms"]:
+        mine = [(c_, v) for (s2, c_), v in D["conv"].items() if s2 == s_]
+        mine.sort(key=lambda kv: (kv[0] != "INR", kv[0]))
+        line = go.Figure()
+        cut = None
+        for j, (c_, (dd, nn, tt)) in enumerate(mine):
+            cut = dd.index[-1] - pd.Timedelta(days=period_days(win))
+            z = dd["close"][dd.index >= cut]
+            if len(z) < 2:
+                continue
+            xx = z.index.tz_convert(IST).tz_localize(None) if z.index.tz is not None else z.index
+            lab_c = "native" if nn == "native" else (c_ if c_ != "Native" else f"{tt} (own)")
+            line.add_trace(go.Scatter(x=xx, y=(z / z.iloc[0] - 1) * 100, name=lab_c, mode="lines",
+                                      line=dict(color=PAL[j % len(PAL)], width=3 if c_ == "INR" else 1.8)))
+        line.add_hline(y=0, line=dict(color="rgba(255,255,255,0.4)", width=1, dash="dot"))
+        line.update_layout(title=f"{s_} - cumulative return % over {win} ({tf_})", template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117",
+                           height=400, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0), hovermode="x unified", yaxis_ticksuffix="%")
+        if TF_MIN[tf_] < 1440:
+            line.update_xaxes(rangebreaks=scv_breaks(line.data[0].x if line.data else [], s_, tf_))
+        bar = go.Figure()
+        for j, (c_, (dd, nn, tt)) in enumerate(mine):
+            sub = rt[(rt["Ticker"] == s_) & (rt["Currency"] == (tt if nn != "native" else "native")) & rt["Return %"].notna()]
+            bar.add_trace(go.Bar(x=sub["Period"], y=sub["Return %"], name=c_ if nn != "native" else "native", marker_color=PAL[j % len(PAL)],
+                                 text=[f"{v:+.1f}%" for v in sub["Return %"]], textposition="outside", textfont=dict(color="#ffffff", size=11)))
+        bar.update_layout(title=f"{s_} - return % by period", template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", barmode="group",
+                          height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0), yaxis_ticksuffix="%")
+        bar.update_xaxes(categoryorder="array", categoryarray=sorted(pers_, key=period_days))
+        cL, cR = st.columns(2)
+        cL.plotly_chart(brighten(line), key=f"fx_cum_{slug(s_)}", **STRETCH)
+        cR.plotly_chart(brighten(bar), key=f"fx_bar_{slug(s_)}", **STRETCH)
     # ---- charts + OHLC ------------------------------------------------------------------------------
     st.markdown("#### Chart and OHLC data")
-    shown = list(dict.fromkeys(c_ for (_s, c_) in D["conv"]))
-    disp = st.selectbox("Currency for the chart / OHLC table", shown, index=0, key="fx_disp")
-    items = [s_ for s_ in D["syms"] if (s_, disp) in D["conv"]]
+    order = [c_ for c_ in D["ccys"] if any(k_[1] == c_ for k_ in keys)] + [c_ for c_ in ["INR"] if c_ not in D["ccys"]]
+    shown = list(dict.fromkeys(order + [k_[1] for k_ in keys]))
+    d1, d2_, d3 = st.columns([1, 1, 1])
+    disp = d1.selectbox("Currency for the chart / OHLC table", shown, index=0, key="fx_disp")
+    ohlc_per = d2_.selectbox("OHLC table period", pers_, index=pers_.index(big), key="fx_ohlc_per")
+    show_n = int(d3.number_input("Max OHLC rows (0 = every candle in the period)", min_value=0, value=0, step=50, key="fx_rows_all"))
+    items = [s_ for s_ in D["syms"] if get_conv(s_, disp)]
     tabs = st.tabs(items) if len(items) > 1 else [st.container()]
     for tb, s_ in zip(tabs, items):
         with tb:
-            d2, nat, tgt = D["conv"][(s_, disp)]
+            d2, nat, tgt = get_conv(s_, disp)
             X = Ctx(d2, tf_, int(k))
             lab = f"{s_} in {tgt}" if nat != "native" else s_
             last, prev = float(d2["close"].iloc[-1]), float(d2["close"].iloc[-2])
@@ -7746,32 +8145,24 @@ def tab_currency(cfg):
             m[3].button("⬅ Apply to sidebar", on_click=cb_apply, args=(s_, tf_, D["pers"][-1]), key=f"fx_apply_{slug(s_)}")
             st.plotly_chart(ca_figure(d2, X, 0, sel, f"{lab} ({tf_})", s_, tf_, show_bars=int(show_bars), height=int(height)),
                             key=f"fx_chart_{slug(s_)}", **STRETCH)
-            if len(D["ccys"]) > 1 or nat != "native":
-                reb = go.Figure()
-                for (s2, c2_), (dd, nn, tt) in D["conv"].items():
-                    if s2 != s_:
-                        continue
-                    z = dd["close"].tail(int(show_bars))
-                    reb.add_trace(go.Scatter(x=z.index.tz_localize(None) if z.index.tz is not None else z.index, y=z / z.iloc[0] * 100, name=tt, mode="lines"))
-                d0 = D["raw"][s_]["close"].tail(int(show_bars))
-                reb.add_trace(go.Scatter(x=d0.index.tz_localize(None) if d0.index.tz is not None else d0.index, y=d0 / d0.iloc[0] * 100,
-                                         name=f"{nat if nat != 'native' else 'as quoted'} (own currency)", mode="lines", line=dict(dash="dot", color="#ffffff")))
-                reb.update_layout(title=f"{s_} rebased to 100 (last {int(show_bars)} candles) - same ticker, different currencies", template="plotly_dark",
-                                  paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0))
-                st.plotly_chart(brighten(reb), key=f"fx_reb_{slug(s_)}", **STRETCH)
             t = d2[["open", "high", "low", "close"]].copy()
             t["Change (pts)"] = t["close"].diff()
             t["Change %"] = t["close"].pct_change() * 100
             t["Candle (pts)"] = t["close"] - t["open"]
             t["Candle %"] = (t["close"] / t["open"] - 1) * 100
-            t.index = [fmt_ts(i) for i in t.index]
-            t.index.name = "Time (IST)"
-            t = t.tail(int(show_n)).iloc[::-1].reset_index()
+            t = t[t.index >= t.index[-1] - pd.Timedelta(days=period_days(ohlc_per))]
+            n_all = len(t)
+            t.index = [fmt_d(i) for i in t.index]
+            t.index.name = "Time (IST)" if TF_MIN[tf_] < 1440 else "Date"
+            if show_n > 0:
+                t = t.tail(show_n)
+            t = t.iloc[::-1].reset_index()
             t = t.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"})
             fmt = {c_: "{:,.4f}" for c_ in ("Open", "High", "Low", "Close", "Change (pts)", "Candle (pts)")}
             fmt.update({c_: "{:+.2f}%" for c_ in ("Change %", "Candle %")})
-            st.markdown(f"**OHLC - {lab} ({tf_}, newest first)**")
-            st.dataframe(style_pnl(t, ["Change (pts)", "Change %", "Candle (pts)", "Candle %"]).format(fmt, na_rep="-"), hide_index=True, height=420, **STRETCH)
+            st.markdown(f"**OHLC - {lab} ({tf_}, newest first)** · {len(t):,} of {n_all:,} candles in the last {ohlc_per} "
+                        f"({t.iloc[-1, 0]} → {t.iloc[0, 0]})")
+            st.dataframe(style_pnl(t, ["Change (pts)", "Change %", "Candle (pts)", "Candle %"]).format(fmt, na_rep="-"), hide_index=True, height=520, **STRETCH)
             downloads(t, f"ohlc_{slug(s_)}_{tgt}_{tf_}", f"fx_ohlc_{slug(s_)}")
             cal = fx_calendar(d2, tf_)
             if cal is not None:
@@ -7779,9 +8170,10 @@ def tab_currency(cfg):
                 st.plotly_chart(fx_heat(tt_.values.tolist(), xs, [str(i) for i in tt_.index], f"{lab} - {ttl}"), key=f"fx_cal_{slug(s_)}", **STRETCH)
     # ---- heat-map of period returns -------------------------------------------------------------------
     st.markdown("#### Heat-map: return % by ticker / currency and period")
+    pp = sorted(pers_, key=period_days)
     ylab = [f"{s_} ({tgt if nat != 'native' else 'native'})" for (s_, c_), (d2, nat, tgt) in D["conv"].items()]
-    z = [[period_return(d2, p_)[0] for p_ in pers_] for (_k, (d2, _n, _t)) in D["conv"].items()]
-    st.plotly_chart(fx_heat(z, pers_, ylab, f"Returns % - {tf_} data"), key="fx_heat_main", **STRETCH)
+    z = [[period_return(d2, p_)[0] for p_ in pp] for (_k, (d2, _n, _t)) in D["conv"].items()]
+    st.plotly_chart(fx_heat(z, pp, ylab, f"Returns % - {tf_} data"), key="fx_heat_main", **STRETCH)
     st.caption("Educational analysis from Yahoo data; FX conversion uses the candle's FX close, so intraday results depend on the quality of Yahoo's FX feed.")
 
 
@@ -8528,6 +8920,370 @@ def tab_patterns(cfg):
                "Breakout & retest = first close beyond the line, then a later touch of that line that does not close back through it.")
 
 
+# ----------------------------------------------------------------------------
+# Similar-setups tab: "a ≥ r% move happened before - is the same set-up forming now?"
+# ----------------------------------------------------------------------------
+SS_FEATS = ["RSI (14)", "5-bar move (ATR)", "20-bar move (ATR)", "Distance from EMA20 (ATR)", "Distance from EMA50 (ATR)",
+            "Trend: EMA20 vs EMA50 (ATR)", "Volatility regime (ATR ÷ 50-bar avg)", "Range compression (10-bar range ÷ ATR)",
+            "Position in 50-bar range", "Distance below 50-bar high (ATR)", "Volume ÷ 20-bar average", "MACD histogram (ATR)"]
+SS_TGT = ["Conservative (25th percentile of past moves)", "Median of past moves", "Threshold move only"]
+
+
+def ss_features(X):
+    n, c = X.n, X.c
+    a = np.asarray(X.atr(14), float).copy()
+    a[~np.isfinite(a) | (a <= 0)] = np.nan
+
+    def lag(x, k):
+        o = np.full(n, np.nan)
+        o[k:] = x[:-k]
+        return o
+    e20, e50 = X.ema(20), X.ema(50)
+    hh50, ll50 = X.hh(50), X.ll(50)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        atr_avg = pd.Series(a).rolling(50, min_periods=20).mean().to_numpy()
+        vavg = pd.Series(X.v).rolling(20, min_periods=10).mean().shift(1).to_numpy()
+        volr = np.where((vavg > 0) & (X.v > 0), np.log(X.v / vavg), np.nan)
+        F = {"RSI (14)": np.asarray(X.rsi(14), float), "5-bar move (ATR)": (c - lag(c, 5)) / a, "20-bar move (ATR)": (c - lag(c, 20)) / a,
+             "Distance from EMA20 (ATR)": (c - e20) / a, "Distance from EMA50 (ATR)": (c - e50) / a, "Trend: EMA20 vs EMA50 (ATR)": (e20 - e50) / a,
+             "Volatility regime (ATR ÷ 50-bar avg)": a / atr_avg, "Range compression (10-bar range ÷ ATR)": (X.hh(10) - X.ll(10)) / a,
+             "Position in 50-bar range": (c - ll50) / (hh50 - ll50), "Distance below 50-bar high (ATR)": (hh50 - c) / a,
+             "Volume ÷ 20-bar average": volr, "MACD histogram (ATR)": np.asarray(X.macd()[2], float) / a}
+    return F
+
+
+def ss_analyse(df, tf, P):
+    """-> (setup rows, episode rows, note)."""
+    from numpy.lib.stride_tricks import sliding_window_view as swv
+    X = Ctx(df, tf, 3)
+    n, H, r = X.n, int(P["H"]), P["r"] / 100.0
+    if n < max(150, H + 80):
+        return [], [], f"only {n} candles (need ≥ {max(150, H + 80)})"
+    F = ss_features(X)
+    names = [k for k in P["feats"] if k in F and not (k.startswith("Volume") and not np.isfinite(F[k]).any())]
+    if len(names) < 2:
+        return [], [], "fewer than 2 usable set-up features (volume missing?)"
+    M = np.column_stack([F[k] for k in names])
+    ok = np.isfinite(M).all(axis=1)
+    if not ok[-1] or ok.sum() < 80:
+        return [], [], "not enough indicator history for the current candle"
+    mu, sd = M[ok].mean(0), M[ok].std(0)
+    sd[sd == 0] = 1.0
+    Z = np.clip((M - mu) / sd, -4, 4)
+    with np.errstate(invalid="ignore"):
+        rms = np.sqrt(np.nanmean((Z - Z[-1]) ** 2, axis=1))
+    sim = 100.0 * np.exp(-0.5 * (rms / 0.8) ** 2)        # 100% = identical, ~60% = RMS gap of 0.8σ, ~20% = unrelated bars
+    sim[~ok] = np.nan
+    m = n - H
+    Wh, Wl, c0 = swv(X.h[1:], H)[:m], swv(X.l[1:], H)[:m], X.c[:m]
+    atrp = float(X.atr(14)[-1] / X.c[-1]) * 100
+    rows, eprows = [], []
+    for side in P["dirs"]:
+        up = side == "Up"
+        gain = (Wh.max(1) / c0 - 1) if up else (1 - Wl.min(1) / c0)
+        hit = (Wh >= (c0 * (1 + r))[:, None]) if up else (Wl <= (c0 * (1 - r))[:, None])
+        idx = np.flatnonzero((gain >= r) & ok[:m])
+        eps = []
+        if len(idx):
+            for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+                i = int(run[np.argmax(gain[run])])
+                kr = int(np.argmax(hit[i]))
+                if up:
+                    mae, kpk = 1 - Wl[i, :kr + 1].min() / c0[i], int(np.argmax(Wh[i]))
+                else:
+                    mae, kpk = Wh[i, :kr + 1].max() / c0[i] - 1, int(np.argmin(Wl[i]))
+                eps.append(dict(i=i, peak=i + 1 + kpk, bars=kpk + 1, move=float(gain[i] * 100), mae=float(max(mae, 0) * 100), sim=float(sim[i])))
+        good = sorted([e for e in eps if e["sim"] >= P["thr"]], key=lambda e: -e["sim"])
+        best = max((e["sim"] for e in eps), default=0.0)
+        if len(good) < P["min_n"]:
+            rows.append({"_skip": True, "Ticker": "", "Direction": "Long" if up else "Short", "n_past": len(eps), "best": best})
+            continue
+        use = good[:int(P["kmax"])]
+        slp = float(np.clip(np.percentile([e["mae"] for e in use], 75), max(1.0 * atrp, 0.5), max(3.0 * atrp, 0.5)))
+        moves = [e["move"] for e in use]
+        tgt = {SS_TGT[0]: float(np.percentile(moves, 25)), SS_TGT[1]: float(np.median(moves))}.get(P["tgt_mode"], P["r"])
+        tgt = max(tgt, P["r"])
+        cand = np.flatnonzero((sim[:m] >= P["thr"]) & ok[:m])
+        chosen, lasti = [], -10 ** 9
+        for i in cand:
+            if i - lasti >= max(H // 2, 1):
+                chosen.append(int(i))
+                lasti = int(i)
+        rets = []
+        for i in chosen:
+            e0 = X.c[i]
+            sl_px, tg_px = (e0 * (1 - slp / 100), e0 * (1 + tgt / 100)) if up else (e0 * (1 + slp / 100), e0 * (1 - tgt / 100))
+            ret = None
+            for k in range(H):
+                lo, hi = X.l[i + 1 + k], X.h[i + 1 + k]
+                if (up and lo <= sl_px) or ((not up) and hi >= sl_px):
+                    ret = -slp
+                    break
+                if (up and hi >= tg_px) or ((not up) and lo <= tg_px):
+                    ret = tgt
+                    break
+            if ret is None:
+                ret = ((X.c[i + H] / e0 - 1) if up else (1 - X.c[i + H] / e0)) * 100
+            rets.append(ret)
+        rets = np.asarray(rets, float)
+        e_now = float(X.c[-1])
+        sl_px, tg_px = (e_now * (1 - slp / 100), e_now * (1 + tgt / 100)) if up else (e_now * (1 + slp / 100), e_now * (1 - tgt / 100))
+
+        def fv(k_, f="{:.0f}"):
+            return f.format(F[k_][-1]) if k_ in names and np.isfinite(F[k_][-1]) else None
+        bits = [f"RSI {fv('RSI (14)')}" if fv("RSI (14)") else None,
+                f"{fv('Distance from EMA20 (ATR)', '{:+.1f}')} ATR vs EMA20" if fv("Distance from EMA20 (ATR)") else None,
+                f"{fv('Position in 50-bar range') and F['Position in 50-bar range'][-1] * 100:.0f}% of 50-bar range" if fv("Position in 50-bar range") else None,
+                f"10-bar range {fv('Range compression (10-bar range ÷ ATR)', '{:.1f}')} ATR" if fv("Range compression (10-bar range ÷ ATR)") else None]
+        past = []
+        for e in use[:3]:
+            t0, t1 = df.index[e["i"]], df.index[min(e["peak"], n - 1)]
+            fm = (lambda t_: fmt_ts(t_)[:10]) if TF_MIN.get(tf, 0) >= 1440 else (lambda t_: fmt_ts(t_)[5:16])
+            past.append(f"{fm(t0)} → {fm(t1)}: {'+' if up else '-'}{e['move']:.1f}% in {e['bars']} bars (sim {e['sim']:.0f}%)")
+        rows.append({"_skip": False, "_use": use, "_eps": eps, "_up": up, "_df": None,
+                     "Direction": "Long" if up else "Short", "Similarity %": round(float(np.mean([e["sim"] for e in use])), 1),
+                     "Past moves": len(eps), "Similar past moves": len(good), "Median past move %": round(float(np.median(moves)), 1),
+                     "Median bars to move": int(np.median([e["bars"] for e in use])), "Past dates (IST)": " | ".join(past),
+                     "Set-up now": " · ".join(b_ for b_ in bits if b_), "Entry": round(e_now, 2), "SL": round(sl_px, 2), "Target": round(tg_px, 2),
+                     "Risk %": round(slp, 2), "Expected return %": round(tgt, 2), "R:R": round(tgt / slp, 2),
+                     "Win rate % (all similar bars)": round(float((rets > 0).mean() * 100), 1) if len(rets) else None,
+                     "Expectancy % / trade": round(float(rets.mean()), 2) if len(rets) else None, "Similar bars tested": len(rets),
+                     "Entry time (IST)": fmt_ts(df.index[-1])[:10 if TF_MIN.get(tf, 0) >= 1440 else 16]})
+        for j, e in enumerate(good):
+            eprows.append({"Direction": "Long" if up else "Short", "Rank": j + 1, "Set-up candle (IST)": fmt_ts(df.index[e["i"]])[:10 if TF_MIN.get(tf, 0) >= 1440 else 16],
+                           "Peak candle (IST)": fmt_ts(df.index[min(e["peak"], n - 1)])[:10 if TF_MIN.get(tf, 0) >= 1440 else 16], "Move %": round(e["move"], 2),
+                           "Bars to peak": e["bars"], "Max adverse %": round(e["mae"], 2), "Similarity %": round(e["sim"], 1),
+                           "Used for levels": j < int(P["kmax"])})
+    return rows, eprows, ""
+
+
+def ss_candles(fig, d, tf, row=None, col=None):
+    fm = (lambda t_: fmt_ts(t_)[:10]) if TF_MIN.get(tf, 0) >= 1440 else (lambda t_: fmt_ts(t_)[5:16])
+    xs = [fm(t_) for t_ in d.index]
+    kw = {} if row is None else dict(row=row, col=col)
+    fig.add_trace(go.Candlestick(x=xs, open=d["open"], high=d["high"], low=d["low"], close=d["close"], showlegend=False, whiskerwidth=0.6,
+                                 increasing=dict(line=dict(color="#2ebd85", width=1), fillcolor="#2ebd85"),
+                                 decreasing=dict(line=dict(color="#f6465d", width=1), fillcolor="#f6465d")), **kw)
+    return xs
+
+
+def ss_now_fig(df, tf, r_, title, bars=120):
+    d = df.tail(bars)
+    fig = go.Figure()
+    xs = ss_candles(fig, d, tf)
+    e, sl, tg = r_["Entry"], r_["SL"], r_["Target"]
+    fig.add_hrect(y0=min(e, tg), y1=max(e, tg), fillcolor="rgba(46,189,133,0.13)", line_width=0)
+    fig.add_hrect(y0=min(e, sl), y1=max(e, sl), fillcolor="rgba(246,70,93,0.13)", line_width=0)
+    for y, nm, col in ((e, f"Entry {e:g}", "#ffffff"), (sl, f"SL {sl:g}  (-{r_['Risk %']}%)", "#f6465d"), (tg, f"Target {tg:g}  (+{r_['Expected return %']}%)", "#2ebd85")):
+        fig.add_hline(y=y, line=dict(color=col, width=1.4, dash="dash"), annotation_text=nm, annotation_position="top left", annotation_font_color=col)
+    fig.update_layout(title=title, template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=470, margin=dict(l=10, r=10, t=50, b=10),
+                      xaxis_rangeslider_visible=False)
+    fig.update_xaxes(type="category", nticks=8, gridcolor="rgba(255,255,255,0.05)")
+    fig.update_yaxes(side="right", gridcolor="rgba(255,255,255,0.05)")
+    return brighten(fig)
+
+
+def ss_hist_fig(df, tf, r_, H, pre=30, post=5):
+    from plotly.subplots import make_subplots
+    use = r_["_use"]
+    k = min(len(use), 3)
+    ttl = []
+    for e in use[:k]:
+        ttl.append(f"{fmt_ts(df.index[e['i']])[:10]}  {'+' if r_['_up'] else '-'}{e['move']:.1f}% in {e['bars']} bars · sim {e['sim']:.0f}%")
+    fig = make_subplots(rows=1, cols=k, subplot_titles=ttl, horizontal_spacing=0.04)
+    for j, e in enumerate(use[:k], start=1):
+        a, b = max(0, e["i"] - pre), min(len(df), e["i"] + H + post + 1)
+        d = df.iloc[a:b]
+        xs = ss_candles(fig, d, tf, 1, j)
+        x_set, x_pk = xs[e["i"] - a], xs[min(e["peak"], b - 1) - a]
+        fig.add_vline(x=x_set, line=dict(color="#ffd400", width=1.5, dash="dot"), row=1, col=j)
+        fig.add_trace(go.Scatter(x=[x_set], y=[float(df["close"].iloc[e["i"]])], mode="markers+text", text=["set-up"], textposition="bottom center",
+                                 marker=dict(color="#ffd400", size=9), showlegend=False), row=1, col=j)
+        pk_y = float(df["high"].iloc[min(e["peak"], len(df) - 1)] if r_["_up"] else df["low"].iloc[min(e["peak"], len(df) - 1)])
+        fig.add_trace(go.Scatter(x=[x_pk], y=[pk_y], mode="markers+text", text=[f"{'+' if r_['_up'] else '-'}{e['move']:.1f}%"],
+                                 textposition="top center" if r_["_up"] else "bottom center", marker=dict(color="#4fc3f7", size=9), showlegend=False), row=1, col=j)
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=380, margin=dict(l=10, r=10, t=60, b=10),
+                      xaxis_rangeslider_visible=False)
+    for j in range(1, k + 1):
+        fig.update_layout(**{f"xaxis{j if j > 1 else ''}_rangeslider_visible": False})
+    fig.update_xaxes(type="category", nticks=4, gridcolor="rgba(255,255,255,0.05)")
+    fig.update_yaxes(gridcolor="rgba(255,255,255,0.05)")
+    return brighten(fig)
+
+
+def ss_watch_check(key, sym, side_long, e, sl, tg, price, prev):
+    """Alerts when price touches / crosses entry, SL or target (each fires once per scan result)."""
+    fired = st.session_state.setdefault("_ss_fired", set())
+    out = []
+
+    def crossed(lv):
+        return abs(price - lv) / lv <= 0.0015 or (prev is not None and (prev - lv) * (price - lv) < 0)
+    for nm, lv, kind in (("ENTRY", e, "entry"), ("TARGET", tg, "target"), ("STOP-LOSS", sl, "sl")):
+        if (key, nm) not in fired and crossed(lv) and (nm != "TARGET" or (price >= lv if side_long else price <= lv)) \
+                and (nm != "STOP-LOSS" or (price <= lv if side_long else price >= lv)):
+            fired.add((key, nm))
+            alert_push(kind, f"{sym} {'LONG' if side_long else 'SHORT'}: {nm} level {lv:g} reached (price {price:g})")
+            out.append(nm)
+    return out
+
+
+def tab_similar(cfg):
+    st.subheader("🧬 Similar set-ups (past move → same set-up forming now)")
+    st.caption("1) finds every past **≥ r % move** within N candles, 2) describes the technical set-up just before each (RSI, distance from EMAs, range compression, "
+               "position in range, volume, MACD…), 3) checks whether **today's candle looks like those set-ups**, and 4) turns the best matches into an entry / SL / target. "
+               "Win-rate and expectancy are measured on **every** past bar that looked like today (not only those that worked), so the numbers are not cherry-picked.")
+    u1, u2 = st.columns([2, 2])
+    uni = u1.selectbox("Universe", ["Ticker list (dropdown / custom / ratios)", "All F&O stocks"] + list(SCV_INDEX_FILES), key="ss_uni")
+    fno = u2.checkbox("Only F&O stocks", value=False, key="ss_fno")
+    if uni.startswith("Ticker list"):
+        syms, un = list(dict.fromkeys(ticker_multi("ss", default=[], custom_default="RELIANCE.NS, TCS.NS, HDFCBANK.NS", title="Stocks / tickers"))), []
+    else:
+        syms, un = scv_universe(uni, [], fno)
+    for nt in un:
+        st.caption(f"ℹ️ {nt}")
+    a = st.columns(5)
+    tf = w_sel("Timeframe", "ss_tf", TF_LIST, "1d", box=a[0])
+    per = w_sel("Period", "ss_per", TF_PERIODS[tf], "5y" if "5y" in TF_PERIODS[tf] else TF_DEFAULT_PERIOD[tf], box=a[1])
+    r = w_num("Past move to look for (%)", "ss_r", 10.0, box=a[2], min_value=0.1, step=0.5)
+    H = w_num("…reached within N candles", "ss_h", 20, box=a[3], min_value=3)
+    dirs = a[4].multiselect("Direction", ["Up", "Down"], default=["Up", "Down"], key="ss_dirs", format_func=lambda x: "Up (long)" if x == "Up" else "Down (short)")
+    b = st.columns(5)
+    thr = w_num("Min similarity to today (%)", "ss_thr", 60.0, box=b[0], min_value=10.0, max_value=99.0, step=5.0)
+    kmax = w_num("Best past analogs used for levels", "ss_k", 5, box=b[1], min_value=1)
+    min_n = w_num("Min similar past moves needed", "ss_minn", 2, box=b[2], min_value=1)
+    tgt_mode = b[3].selectbox("Target based on", SS_TGT, key="ss_tgt")
+    pat_on = b[4].checkbox("List chart patterns active now", value=False, key="ss_pat")
+    feats = st.multiselect("Set-up features used for the comparison", SS_FEATS, default=SS_FEATS, key="ss_feats")
+    P = dict(r=float(r), H=int(H), dirs=list(dirs), thr=float(thr), kmax=int(kmax), min_n=int(min_n), tgt_mode=tgt_mode, feats=feats)
+    st.caption(f"{len(syms)} symbols → about {len(syms) * REQUEST_DELAY:.0f}s minimum (0.3 s between data requests).")
+    if st.button("🧬 Find similar set-ups", type="primary", key="ss_run", disabled=not (syms and dirs and len(feats) >= 2)):
+        rows, eps, skips, errs, data = [], [], [], [], {}
+        prog = st.progress(0.0)
+        for i, sym in enumerate(syms):
+            prog.progress((i + 1) / len(syms), text=f"{sym} ({i + 1}/{len(syms)})")
+            try:
+                df, _, _, msg = load_for(cfg, sym, tf, per)
+                if df is None:
+                    errs.append(f"{sym}: {msg}")
+                    continue
+                rs, es, note = ss_analyse(df, tf, P)
+            except Exception as e:  # noqa
+                errs.append(f"{sym}: {type(e).__name__}: {e}")
+                continue
+            if note:
+                errs.append(f"{sym}: {note}")
+                continue
+            data[sym] = df
+            for r_ in rs:
+                if r_.get("_skip"):
+                    skips.append(f"{sym} {r_['Direction']}: {r_['n_past']} past moves, best similarity {r_['best']:.0f}% (< {P['thr']:.0f}% or too few)")
+                    continue
+                r_.update(Ticker=sym, Timeframe=tf, Period=per)
+                if pat_on:
+                    try:
+                        nt_ = []
+                        want = "bull" if r_["_up"] else "bear"
+                        pl = [p_["name"] for p_ in ps_scan(Ctx(df, tf, 3), PS_ALL, dict(PS_DEFAULT), nt_) if p_["bias"] in (want, "neutral")]
+                        r_["Patterns now"] = ", ".join(pl[:4])
+                    except Exception:
+                        r_["Patterns now"] = ""
+                rows.append(r_)
+            for e_ in es:
+                eps.append({"Ticker": sym, **e_})
+        prog.empty()
+        st.session_state["ss_res"] = {"rows": rows, "eps": eps, "skips": skips, "errs": errs, "data": data, "tf": tf, "per": per, "P": P,
+                                      "ts": datetime.now().strftime("%H:%M:%S"), "n": len(syms)}
+        st.session_state["_ss_fired"] = set()
+    R = st.session_state.get("ss_res")
+    if not R:
+        return
+    rows = sorted(R["rows"], key=lambda x: (-(x.get("Expectancy % / trade") or -99), -x["Similarity %"]))
+    st.markdown(f"**{len(rows)} set-ups forming now on {len({x['Ticker'] for x in rows})} of {R['n']} tickers** · {R['tf']} / {R['per']} · "
+                f"past move ≥ {R['P']['r']:g}% within {R['P']['H']} candles · {R['ts']}")
+    cols = ["Ticker", "Timeframe", "Period", "Direction", "Similarity %", "Past moves", "Similar past moves", "Median past move %", "Median bars to move",
+            "Past dates (IST)", "Set-up now"] + (["Patterns now"] if any("Patterns now" in x for x in rows) else []) + \
+           ["Entry", "SL", "Target", "Risk %", "Expected return %", "R:R", "Win rate % (all similar bars)", "Expectancy % / trade", "Similar bars tested", "Entry time (IST)"]
+    if rows:
+        tbl = pd.DataFrame([{k: x.get(k) for k in cols} for x in rows])
+        st.dataframe(tbl, hide_index=True, **STRETCH)
+        downloads(tbl, "similar_setups", "ss_dl")
+        st.caption("Entry = last close. SL = 75th-percentile adverse move of the analogs (floored at 1×, capped at 3× ATR). Target per the setting above. "
+                   "Win rate / expectancy replay this exact entry-SL-target on all past bars with similarity ≥ threshold (SL checked before target, no costs).")
+    else:
+        st.info("No ticker has a similar-enough set-up right now. Lower the minimum similarity, the % move, or the minimum number of past moves.")
+    if R["eps"]:
+        with st.expander(f"Past episodes behind these set-ups ({len(R['eps'])})"):
+            et = pd.DataFrame(R["eps"])
+            st.dataframe(et, hide_index=True, **STRETCH)
+            downloads(et, "similar_setups_past_episodes", "ss_dl2")
+    if R["skips"]:
+        with st.expander(f"{len(R['skips'])} ticker / direction combinations without a similar-enough set-up"):
+            st.write("\n".join(R["skips"][:80]))
+    if R["errs"]:
+        with st.expander(f"{len(R['errs'])} tickers skipped (data problems)"):
+            st.write("\n".join(R["errs"][:60]))
+    if not rows:
+        return
+    labels = [f"{x['Ticker']} · {x['Direction']} · sim {x['Similarity %']:.0f}%" for x in rows]
+    g1, g2 = st.columns([3, 1])
+    mode = g2.radio("Charts", ["Choose", "One per ticker", "All"], key="ss_mode")
+    if mode == "Choose":
+        chosen = g1.multiselect("Rows to plot", labels, default=labels[:1], key="ss_choose")
+        idxs = [labels.index(c_) for c_ in chosen if c_ in labels]
+    elif mode == "One per ticker":
+        seen, idxs = set(), []
+        for i_, x in enumerate(rows):
+            if x["Ticker"] not in seen:
+                seen.add(x["Ticker"])
+                idxs.append(i_)
+    else:
+        idxs = list(range(len(rows)))
+    idxs = idxs[:25]
+    watch = st.checkbox("🔔 Watch live prices for the plotted set-ups - alert when entry / SL / target is reached (needs Sound alerts ticked in the sidebar for the beep)",
+                        value=False, key="ss_watch")
+    wev = int(st.number_input("Watch every (s)", min_value=10, value=30, step=5, key="ss_watch_s")) if watch else 0
+    for i_ in idxs:
+        x = rows[i_]
+        df = R["data"][x["Ticker"]]
+        long_ = x["Direction"] == "Long"
+        st.markdown(f"##### {'🟢' if long_ else '🔴'} {x['Ticker']} - {x['Direction']} · entry {x['Entry']:g} · SL {x['SL']:g} · target {x['Target']:g} "
+                    f"(R:R {x['R:R']}, expectancy {x['Expectancy % / trade']}%/trade over {x['Similar bars tested']} similar bars)")
+        st.caption(f"Set-up now: {x['Set-up now']}.  Past: {x['Past dates (IST)']}")
+        st.plotly_chart(ss_now_fig(df, R["tf"], x, f"{x['Ticker']} ({R['tf']}) - current set-up with entry / SL / target"),
+                        key=f"ss_now_{i_}_{slug(x['Ticker'])}", **STRETCH)
+        st.plotly_chart(ss_hist_fig(df, R["tf"], x, R["P"]["H"]), key=f"ss_hist_{i_}_{slug(x['Ticker'])}", **STRETCH)
+
+    if watch and idxs:
+        def watch_panel():
+            wr = []
+            prevs = st.session_state.setdefault("_ss_prev", {})
+            for i_ in idxs[:12]:
+                x = rows[i_]
+                key = (x["Ticker"], x["Direction"], R["ts"])
+                try:
+                    d_, _, msg = fetch_series(x["Ticker"], R["tf"], cfg["source"], cfg["creds"], LIVE_SPAN_DAYS.get(R["tf"], 0))
+                    if d_ is None or not len(d_):
+                        wr.append({"Ticker": x["Ticker"], "Status": msg or "no data"})
+                        continue
+                    px = float(d_["close"].iloc[-1])
+                except Exception as e:  # noqa
+                    wr.append({"Ticker": x["Ticker"], "Status": f"{type(e).__name__}"})
+                    continue
+                hit = ss_watch_check(key, x["Ticker"], x["Direction"] == "Long", x["Entry"], x["SL"], x["Target"], px, prevs.get(key))
+                prevs[key] = px
+                wr.append({"Ticker": x["Ticker"], "Direction": x["Direction"], "Price now": round(px, 2), "To entry %": round((px / x["Entry"] - 1) * 100, 2),
+                           "To SL %": round((px / x["SL"] - 1) * 100, 2), "To target %": round((px / x["Target"] - 1) * 100, 2),
+                           "Reached": ", ".join(hit) or ", ".join(nm for (k_, nm) in st.session_state.get("_ss_fired", set()) if k_ == key) or "-",
+                           "Checked": datetime.now().strftime("%H:%M:%S")})
+            st.markdown("**Live level watch**")
+            st.dataframe(pd.DataFrame(wr), hide_index=True, **STRETCH)
+            alert_flush()
+            if not st.session_state.get("sb_sound"):
+                st.caption("Sound is off - tick '🔔 Play a sound…' in the sidebar to hear the alerts.")
+        st.fragment(run_every=wev)(watch_panel)()
+    st.caption("Statistical look-alike search on past price action - similar set-ups raise the odds but never guarantee the outcome. Educational, not investment advice.")
+
+
 def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
@@ -8540,9 +9296,9 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
-                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns"])
+                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups"])
     with t1:
         tab_backtest(cfg)
     with t2:
@@ -8569,6 +9325,9 @@ def main():
         tab_currency(cfg)
     with t13:
         tab_patterns(cfg)
+    with t14:
+        tab_similar(cfg)
+    alert_flush()
 
 
 main()
