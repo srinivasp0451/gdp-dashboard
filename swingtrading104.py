@@ -4719,6 +4719,7 @@ def style_pnl(df, cols):
 
 
 def live_panel():
+    st.session_state["_grp"] = "Live"
     """Fragment body - only this block re-runs every few seconds."""
     L = live_state()
     cfg = L["cfg"] or st.session_state.get("_cfg_now")
@@ -5126,8 +5127,25 @@ def tab_optimize(cfg):
     if st.button("🚀 Run optimization", type="primary", key="op_run", disabled=not (syms and pairs and strats and ((methods and pts_pair) or gen_pairs))):
         rows, skipped = [], []
         prog = st.progress(0.0, text="Starting…")
+        live_box = st.empty()
         total, done = max(runs, 1), 0
         rr_only = obj.startswith("Risk")
+
+        def show_partial():
+            """Best results found so far, refreshed after every strategy / filter run while the search is still going."""
+            if not rows:
+                return
+            d_ = pd.DataFrame(rows)
+            ok_ = d_[d_["Trades"] >= min_tr]
+            if obj == "Accuracy":
+                ok_ = ok_[ok_["Accuracy %"] >= min_acc]
+            if not len(ok_):
+                ok_ = d_
+            d_ = ok_.sort_values("Score", ascending=False).head(min(int(top_n), 15)).reset_index(drop=True)
+            d_.insert(0, "Rank", d_.index + 1)
+            with live_box.container():
+                st.markdown(f"**⏳ Results so far** - {len(rows)} combinations tested, {done}/{total} runs done (best {len(d_)} shown; the table is final when the run ends)")
+                st.dataframe(bold_cols(d_.drop(columns=["Score", "_sp", "_ov"], errors="ignore"), ["Probability of profit %"]), hide_index=True, **STRETCH)
         for sym in syms:
             for tf, per in pairs:
                 cc0 = {**cfg, "sym": sym, "tf": tf, "period": per}
@@ -5234,7 +5252,9 @@ def tab_optimize(cfg):
                                        {"sb_sl_mode": "Custom points", "sb_sl_pts": float(sl), "sb_tg_mode": "Custom points", "sb_tg_pts": float(tg)}))
                     for sc, m, sm, ds, tm, dt, ov in gen:
                         rows.append(mk(sc, m, sm, ds, tm, dt, (float(ds) if sm == "Custom points" else None, float(dt) if tm == "Custom points" else None), ov))
+                    show_partial()
         prog.empty()
+        live_box.empty()
         df = pd.DataFrame(rows)
         note = ""
         if len(df):
@@ -5868,8 +5888,56 @@ def fig_docx(fg, title, info=None, table=None):
     return bio.getvalue()
 
 
+def fig_register(fg, key, title=None):
+    """Remember the candlestick charts drawn in the current tab so 'Export all charts' can put them in one Word file."""
+    try:
+        if not any(t.type == "candlestick" for t in fg.data):
+            return
+        ttl = title or (fg.layout.title.text if fg.layout.title and fg.layout.title.text else key)
+        st.session_state.setdefault("_figreg", {}).setdefault(st.session_state.get("_grp", "misc"), {})[key] = (fg, str(ttl))
+    except Exception:  # noqa
+        pass
+
+
+def figs_docx(items, group):
+    from docx import Document
+    from docx.shared import Inches
+    doc = Document()
+    doc.add_heading(f"{group} - candlestick charts", level=1)
+    doc.add_paragraph(f"Generated {datetime.now().strftime('%d-%b-%Y %H:%M')} IST · {len(items)} chart(s) · for study only, not investment advice.")
+    for i_, (fg, ttl) in enumerate(items, 1):
+        doc.add_heading(f"{i_}. {ttl[:110]}", level=2)
+        doc.add_picture(io.BytesIO(fig_png(fg)), width=Inches(6.5))
+    bio = io.BytesIO()
+    doc.save(bio)
+    return bio.getvalue()
+
+
+def doc_all_btn(group):
+    """One download for every candlestick chart shown in this tab (built only when pressed)."""
+    items = list(st.session_state.get("_figreg", {}).get(group, {}).values())
+    if len(items) < 1:
+        return
+    try:
+        import docx  # noqa: F401
+    except Exception:  # noqa
+        return
+    cap = 60
+    nm = re.sub(r"[^A-Za-z0-9]+", "_", group).strip("_") or "charts"
+    st.download_button(f"📚 Export all {min(len(items), cap)} candlestick chart(s) of this tab to one Word file", data=lambda: figs_docx(items[:cap], group),
+                       file_name=f"{nm}_charts.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                       key=f"docall_{nm}", help=f"Builds the picture of every chart (≈0.5 s each){'; capped at 60' if len(items) > cap else ''}.")
+
+
+def tabrun(group, fn, *a):
+    st.session_state["_grp"] = group
+    fn(*a)
+    doc_all_btn(group)
+
+
 def doc_btn(fg, key, title=None, info=None, table=None):
     """Download button: 'Export chart to Word'. The file is only built when the button is pressed."""
+    fig_register(fg, key, title)
     try:
         import docx  # noqa: F401
     except Exception:  # noqa
@@ -6570,8 +6638,18 @@ def pop_md(p, label="Probability of profit"):
 
 def bold_cols(df, cols):
     cols = [c_ for c_ in cols if c_ in df.columns]
+    if not cols:
+        return df
+
+    def fmt(v):
+        if v is None or (isinstance(v, float) and not np.isfinite(v)):
+            return "" if v is None or (isinstance(v, float) and np.isnan(v)) else ("∞" if v > 0 else "-∞")
+        if isinstance(v, (float, np.floating)):
+            return f"{v:,.2f}" if abs(v) >= 1 or v == 0 else f"{v:.4g}"
+        return v
     try:
-        return df.style.map(lambda v: "font-weight: bold", subset=cols) if cols else df
+        fm = {c_: fmt for c_ in df.columns if pd.api.types.is_float_dtype(df[c_])}
+        return df.style.format(fm).map(lambda v: "font-weight: bold", subset=cols)
     except Exception:  # noqa
         return df
 
@@ -8094,6 +8172,7 @@ def tab_scv(cfg):
             scv_panel(cfg, syms, tf, int(days), int(n), vx, int(rec), strict, minp, show_all, int(bars))
 
     def show():
+        st.session_state["_grp"] = "Short covering"
         if auto and st.session_state.get("scv_res") and syms:
             scv_panel(cfg, syms, tf, int(days), int(n), vx, int(rec), strict, minp, show_all, int(bars))
         R = st.session_state.get("scv_res")
@@ -9923,6 +10002,7 @@ def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
     st.session_state["_unmapped"] = set()
+    st.session_state["_figreg"] = {}
     cfg = render_sidebar()
     st.session_state["_cfg_now"] = cfg
     for t in sorted(st.session_state.get("_unmapped", [])):
@@ -9935,33 +10015,33 @@ def main():
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
                                                             "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups"])
     with t1:
-        tab_backtest(cfg)
+        tabrun("Backtesting", tab_backtest, cfg)
     with t2:
-        tab_live(cfg)
+        tabrun("Live", tab_live, cfg)
     with t3:
         tab_history()
     with t4:
-        tab_optimize(cfg)
+        tabrun("Optimization", tab_optimize, cfg)
     with t5:
-        tab_screener(cfg)
+        tabrun("Screener", tab_screener, cfg)
     with t6:
-        tab_analysis(cfg)
+        tabrun("Chart analysis", tab_analysis, cfg)
     with t7:
-        tab_straddle(cfg)
+        tabrun("Straddle analysis", tab_straddle, cfg)
     with t8:
-        tab_rule16(cfg)
+        tabrun("Rule of 16", tab_rule16, cfg)
     with t9:
-        tab_optprob(cfg)
+        tabrun("Option probability", tab_optprob, cfg)
     with t10:
-        tab_scv(cfg)
+        tabrun("Short covering", tab_scv, cfg)
     with t11:
-        tab_zerohero(cfg)
+        tabrun("Zero Hero", tab_zerohero, cfg)
     with t12:
-        tab_currency(cfg)
+        tabrun("Currency returns", tab_currency, cfg)
     with t13:
-        tab_patterns(cfg)
+        tabrun("Chart patterns", tab_patterns, cfg)
     with t14:
-        tab_similar(cfg)
+        tabrun("Similar setups", tab_similar, cfg)
     alert_flush()
 
 
