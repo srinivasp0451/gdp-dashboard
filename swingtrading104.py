@@ -10334,21 +10334,22 @@ def fp_k(v):
     return f"{v / 1000:.1f}k" if abs(v) >= 1000 else f"{v:.0f}"
 
 
-def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=True, trades=None, title="", height=980):
+def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=True, trades=None, title="", height=980, win=None, show_events=True, focus=None):
     from plotly.subplots import make_subplots
     n = X.n
-    i0 = max(0, n - int(show_bars))
-    idx = np.arange(i0, n)
-    lab = [fmt_ts(t_)[5:16] for t_ in X.t[i0:]]
+    n1 = min(n, win[1] + 1) if win else n
+    i0 = max(0, win[0]) if win else max(0, n - int(show_bars))
+    idx = np.arange(i0, n1)
+    lab = [fmt_ts(t_)[5:16] for t_ in X.t[i0:n1]]
     pos = {int(i): j for j, i in enumerate(idx)}
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.62, 0.2, 0.18],
                         subplot_titles=("Price · volume profile (previous day 09:15 → today 09:15) · stacked imbalances", "Buyers vs sellers & delta (◆ = delta flip)", "Cumulative delta"))
     op = 0.55 if cells_n else 1.0
-    fig.add_trace(go.Candlestick(x=lab, open=X.o[i0:], high=X.h[i0:], low=X.l[i0:], close=X.c[i0:], name="Price", showlegend=False, whiskerwidth=0.5, opacity=op,
+    fig.add_trace(go.Candlestick(x=lab, open=X.o[i0:n1], high=X.h[i0:n1], low=X.l[i0:n1], close=X.c[i0:n1], name="Price", showlegend=False, whiskerwidth=0.5, opacity=op,
                                  increasing=dict(line=dict(color="#2ebd85", width=1), fillcolor="#2ebd85"),
                                  decreasing=dict(line=dict(color="#f6465d", width=1), fillcolor="#f6465d")), row=1, col=1)
     # --- volume profiles (one per day, drawn from that day's first candle) -------------------------------------------------
-    days = [d_ for d_ in dict.fromkeys(X.dates[i0:]) if d_ in fp["prof"]][-int(prof_days):]
+    days = [d_ for d_ in dict.fromkeys(X.dates[i0:n1]) if d_ in fp["prof"]][-int(prof_days):]
     for d_ in days:
         ii = [i for i in idx if X.dates[i] == d_]
         if not ii:
@@ -10401,8 +10402,8 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
             if xx:
                 fig.add_trace(go.Scatter(x=xx, y=yy, mode="text", text=tt, textfont=dict(size=9, color=colr), name=nm, showlegend=False, hoverinfo="skip"), row=1, col=1)
     # --- setups (near LVN → flip candle → entry) -----------------------------------------------------------------------------
-    for e in fp["events"]:
-        if e["entry"] < i0 or e["flip"] < i0 - 1:
+    for e in (fp["events"] if show_events else []):
+        if e["entry"] < i0 or e["flip"] < i0 - 1 or e["entry"] >= n1:
             continue
         f_, k_ = pos.get(e["flip"], 0), pos.get(e["entry"], 0)
         fig.add_shape(type="rect", x0=f_ - 0.45, x1=k_ + 0.45, y0=e["lo"], y1=e["hi"], line=dict(color="#ffee58", width=1, dash="dot"), fillcolor="rgba(255,238,88,0.08)", row=1, col=1)
@@ -10412,6 +10413,17 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
                                  hovertemplate=f"{'LONG' if up else 'SHORT'} {e['px']:,.2f}<br>SL {e['sl']:,.2f}<br>LVN {e['lvn']:,.2f}<br>flip delta {e['flip_delta']:,.0f}<extra></extra>"), row=1, col=1)
         if np.isfinite(e["sl"]):
             fig.add_trace(go.Scatter(x=[lab[k_]], y=[e["sl"]], mode="markers", showlegend=False, marker=dict(symbol="x", size=9, color="#ff5252"), hovertemplate=f"SL {e['sl']:,.2f}<extra></extra>"), row=1, col=1)
+    if focus is not None and focus["entry"] < n1:       # single-setup view: entry / SL / target / LVN lines
+        e = focus
+        rr = float(P.get("rr", 2.0)) if P.get("auto") and P.get("rr_on", True) else None
+        lines = [(e["lvn"], "LVN", "#ff9800"), (e["px"], "Entry", "#ffffff")]
+        if np.isfinite(e["sl"]):
+            lines.append((e["sl"], "SL", "#ff5252"))
+            if rr:
+                lines.append((e["px"] + e["side"] * rr * abs(e["px"] - e["sl"]), f"Target 1:{rr:g}", "#00e676"))
+        for yv, nm, colr in lines:
+            fig.add_trace(go.Scatter(x=[lab[0], lab[-1]], y=[yv, yv], mode="lines+text", line=dict(color=colr, width=1.3, dash="dash"), text=["", f"{nm} {yv:,.2f}"],
+                                     textposition="top left", textfont=dict(color=colr, size=12), showlegend=False, hoverinfo="skip"), row=1, col=1)
     if trades is not None and len(trades):
         lset = set(lab)
         ent = [(str(t_["Entry Time (IST)"])[5:16], t_["Entry Price"], t_["Side"]) for _, t_ in trades.iterrows() if str(t_["Entry Time (IST)"])[5:16] in lset]
@@ -10424,21 +10436,49 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
                                      marker=dict(symbol="circle", size=8, color="#ffa726", line=dict(width=1, color="#000")), hovertemplate="%{text}<extra></extra>"), row=1, col=1)
     # --- delta panels ---------------------------------------------------------------------------------------------------------
     c_ = fp["cells"]
-    fig.add_trace(go.Bar(x=lab, y=c_["btot"][i0:], name="Buyers (ask)", marker_color="rgba(0,230,118,0.55)", marker_line_width=0), row=2, col=1)
-    fig.add_trace(go.Bar(x=lab, y=-c_["stot"][i0:], name="Sellers (bid)", marker_color="rgba(255,82,82,0.55)", marker_line_width=0), row=2, col=1)
-    dl = c_["delta"][i0:]
+    fig.add_trace(go.Bar(x=lab, y=c_["btot"][i0:n1], name="Buyers (ask)", marker_color="rgba(0,230,118,0.55)", marker_line_width=0), row=2, col=1)
+    fig.add_trace(go.Bar(x=lab, y=-c_["stot"][i0:n1], name="Sellers (bid)", marker_color="rgba(255,82,82,0.55)", marker_line_width=0), row=2, col=1)
+    dl = c_["delta"][i0:n1]
     fig.add_trace(go.Scatter(x=lab, y=dl, mode="lines+markers", name="Delta", line=dict(color="#ffffff", width=1.2), marker=dict(size=4, color=np.where(dl >= 0, "#00e676", "#ff5252"))), row=2, col=1)
-    fl = np.flatnonzero(fp["flip"][i0:])
+    fl = np.flatnonzero(fp["flip"][i0:n1])
     if len(fl):
         fig.add_trace(go.Scatter(x=[lab[j] for j in fl], y=dl[fl], mode="markers", name="Delta flip", marker=dict(symbol="diamond", size=11, color="#ffee58", line=dict(width=1, color="#000"))), row=2, col=1)
     cd = pd.Series(c_["delta"]).groupby(X.dates).cumsum().to_numpy() if reset_cd else np.cumsum(c_["delta"])
-    fig.add_trace(go.Scatter(x=lab, y=cd[i0:], mode="lines", name="Cumulative delta", line=dict(color="#4dd0e1", width=2), fill="tozeroy", fillcolor="rgba(77,208,225,0.12)"), row=3, col=1)
+    fig.add_trace(go.Scatter(x=lab, y=cd[i0:n1], mode="lines", name="Cumulative delta", line=dict(color="#4dd0e1", width=2), fill="tozeroy", fillcolor="rgba(77,208,225,0.12)"), row=3, col=1)
     fig.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=height, title=dict(text=title, font=dict(size=16)),
                       margin=dict(l=10, r=10, t=120, b=10), barmode="relative", legend=dict(orientation="h", y=1.075, x=0, font=dict(size=12)), xaxis_rangeslider_visible=False,
                       font=dict(size=12))
     fig.update_xaxes(type="category", nticks=10, gridcolor="rgba(255,255,255,0.05)")
     fig.update_yaxes(side="right", gridcolor="rgba(255,255,255,0.05)")
+    if win:      # zoomed single-setup view: scale the price axis to the candles (and the trade levels), not to the whole profile
+        lo_, hi_ = float(X.l[i0:n1].min()), float(X.h[i0:n1].max())
+        if focus is not None:
+            for v_ in (focus["sl"], focus["px"]):
+                if np.isfinite(v_):
+                    lo_, hi_ = min(lo_, v_), max(hi_, v_)
+        pad = (hi_ - lo_) * 0.12 or 1.0
+        fig.update_yaxes(range=[lo_ - pad, hi_ + pad], row=1, col=1)
     return brighten(fig)
+
+
+def fp_setup_charts(df, X, P, fp, tf, key, max_n=10, picker=True):
+    """One separate, zoomed chart per setup (LVN touch → flip candle → entry), newest first, with bid × ask numbers."""
+    ev = fp["events"]
+    if not ev:
+        st.info("No setups yet.")
+        return
+    order = list(range(len(ev) - 1, -1, -1))
+    n_show = min(len(order), int(max_n))
+    for r_, j in enumerate(order[:n_show]):
+        e = ev[j]
+        i0, i1 = max(0, e["near"] - 8), min(X.n - 1, e["entry"] + 12)
+        up = e["side"] == 1
+        st.markdown(f"##### {'🟢 LONG' if up else '🔴 SHORT'} setup #{j + 1} · LVN {e['lvn']:,.2f} · flip candle {fmt_ts(X.t[e['flip']])} (delta {e['flip_delta']:+,.0f}) · entry {e['px']:,.2f}"
+                    + (f" · SL {e['sl']:,.2f}" if np.isfinite(e["sl"]) else ""))
+        plot(fp_figure(df, X, P, fp, tf, cells_n=i1 - i0 + 1, prof_days=1, win=(i0, i1), show_events=True, focus=e, height=760,
+                       title=f"{('LONG' if up else 'SHORT')} setup #{j + 1} - {fmt_ts(X.t[e['entry']])}"), f"{key}_{j}")
+    if len(order) > n_show:
+        st.caption(f"Showing the latest {n_show} of {len(order)} setups - raise the number above to see more (the Word export button below still takes all charts shown).")
 
 
 FP_SL_OPTS = ["Candle based (flip / previous candle) - fixed", "Candle based + trail by points", "Candle based + trail behind previous candle",
@@ -10505,7 +10545,10 @@ def fp_live_panel():
             Xl = Ctx(d_, cfg["tf"], cfg["swing_k"])
             fpl = fp_prepare(Xl, Pf)
             st.markdown(f"**Footprint status:** {fpl['status']}")
-            plot(fp_figure(d_, Xl, Pf, fpl, cfg["tf"], show_bars=120, cells_n=0, prof_days=2, title=f"{cfg['sym']} ({cfg['tf']}) live footprint", height=820), "fp_live_chart")
+            plot(fp_figure(d_, Xl, Pf, fpl, cfg["tf"], show_bars=120, cells_n=0, prof_days=2, show_events=False, title=f"{cfg['sym']} ({cfg['tf']}) live footprint", height=820), "fp_live_chart")
+            if fpl["events"]:
+                st.markdown("**Latest setups (one chart each)**")
+                fp_setup_charts(d_, Xl, Pf, fpl, cfg["tf"], "fp_live_set", max_n=2)
         except Exception as e:  # noqa
             st.caption(f"live chart unavailable ({type(e).__name__}: {e})")
     tr = [t for t in L["trades"] if t.get("Strategy") == FP_NAME]
@@ -10532,7 +10575,10 @@ def tab_footprint(cfg):
     show_bars = w_num("Candles to plot", "fp_bars", 150, box=a[2], min_value=30, step=10)
     cells_n = w_num("Show bid × ask numbers on the last N candles (0 = off)", "fp_cells", 0, box=a[3], min_value=0, step=5)
     prof_days = w_num("Volume-profile days drawn", "fp_pd", 3, box=a[4], min_value=1, max_value=20)
-    reset_cd = st.checkbox("Reset cumulative delta every day", value=True, key="fp_resetcd")
+    o2 = st.columns(3)
+    reset_cd = o2[0].checkbox("Reset cumulative delta every day", value=True, key="fp_resetcd")
+    mark_ev = o2[1].checkbox("Also mark setups on the main chart", value=False, key="fp_markev", help="Off by default - every setup gets its own chart below.")
+    n_setups = int(o2[2].number_input("Setup charts to show (newest first)", min_value=1, max_value=200, value=10, step=5, key="fp_nsetup"))
     sch = {k[0]: k for k in FP_SCHEMA}
     pick = lambda keys: [sch[k] for k in keys]
     with st.expander("Delta flip, volume profile and LVN / HVN", expanded=True):
@@ -10581,7 +10627,7 @@ def tab_footprint(cfg):
     st.markdown(f"**Now:** {fp['status']}")
     bt = st.session_state.get("fp_bt")
     tr_show = bt["tr"] if bt and bt.get("key") == (sym, tf, per) and len(bt["tr"]) else None
-    plot(fp_figure(df, X, cfg2["sp"][FP_NAME], fp, tf, show_bars=int(show_bars), cells_n=int(cells_n), prof_days=int(prof_days), reset_cd=reset_cd, trades=tr_show,
+    plot(fp_figure(df, X, cfg2["sp"][FP_NAME], fp, tf, show_bars=int(show_bars), cells_n=int(cells_n), prof_days=int(prof_days), reset_cd=reset_cd, trades=tr_show, show_events=mark_ev,
                    title=f"{sym} ({tf}) - footprint, delta and volume profile"), "fp_chart", ns="fp_", sym=sym, df=df, tf=tf, k=cfg["swing_k"])
     if ev:
         rows = []
@@ -10593,6 +10639,8 @@ def tab_footprint(cfg):
             t_ = pd.DataFrame(rows).iloc[::-1]
             st.dataframe(t_, hide_index=True, **STRETCH)
             downloads(t_, "footprint_setups", "fp_dl")
+    st.markdown("#### 🔎 Setups, one chart each")
+    fp_setup_charts(df, X, cfg2["sp"][FP_NAME], fp, tf, "fp_set", max_n=n_setups)
     st.markdown("#### 🧪 Backtest this footprint strategy")
     if st.button("▶ Run footprint backtest", type="primary", key="fp_bt_run"):
         with st.spinner("Back-testing…"):
@@ -10681,14 +10729,18 @@ def oc_baseline(o, mode, mins):
     return None
 
 
-def oc_table(cur, base, mode):
+def oc_table(cur, base, mode, base_iv=None):
     """Wide frame per strike: oi, oi_chg, oi_pct, iv, iv_chg for CE and PE."""
     out = []
     for side in ("CE", "PE"):
         d = cur[cur["side"] == side].set_index("strike").sort_index()
         if mode.startswith("Previous day"):
             b_oi = d["prev_oi"]
-            b_iv = pd.Series(np.nan, index=d.index)
+            if base_iv is not None:      # no previous-day IV exists, so IV change is vs the first snapshot of this session
+                bi = base_iv[base_iv["side"] == side].set_index("strike")
+                b_iv = d.index.map(bi["iv"]).to_series(index=d.index)
+            else:
+                b_iv = pd.Series(np.nan, index=d.index)
         elif base is not None:
             b = base[base["side"] == side].set_index("strike")
             b_oi, b_iv = d.index.map(b["oi"]).to_series(index=d.index), d.index.map(b["iv"]).to_series(index=d.index)
@@ -10707,26 +10759,26 @@ def oc_figure(w, spot, atm, title):
     stp = float(np.median(np.diff(ks))) if len(ks) > 1 else 1.0
     bw = stp * 0.34
     fig = make_subplots(rows=1, cols=4, shared_yaxes=True, horizontal_spacing=0.012, column_widths=[0.26, 0.26, 0.24, 0.24],
-                        subplot_titles=("Open interest  (◀ PUT · CALL ▶)", "Change in OI %  (green ↑ · red ↓)", "Implied volatility %", "Change in IV  (green ↑ · red ↓)"))
+                        subplot_titles=("OI  (CALL ◀ ▶ PUT)", "OI change %", "IV %", "IV change"))
     GREEN, RED, UP, DN = "#26d07c", "#ff5470", "#00e676", "#ff1744"
 
     def bars(col, x, color, text, row_col, name, show=False):
         fig.add_trace(go.Bar(y=ks, x=x, orientation="h", width=bw, marker=dict(color=color, line=dict(width=0)), text=text, textposition="outside", cliponaxis=False,
                              textfont=dict(size=13, color="#e8eef8"), name=name, showlegend=show, hovertemplate="%{y:,.0f}  " + name + ": %{text}<extra></extra>"), row=1, col=col)
     # 1: OI
-    bars(1, -w["PE_oi"].fillna(0), GREEN, [fp_k(v) if np.isfinite(v) else "" for v in w["PE_oi"]], 1, "Put OI", True)
-    bars(1, w["CE_oi"].fillna(0), RED, [fp_k(v) if np.isfinite(v) else "" for v in w["CE_oi"]], 1, "Call OI", True)
+    bars(1, -w["CE_oi"].fillna(0), RED, [fp_k(v) if np.isfinite(v) else "" for v in w["CE_oi"]], 1, "Call OI", True)
+    bars(1, w["PE_oi"].fillna(0), GREEN, [fp_k(v) if np.isfinite(v) else "" for v in w["PE_oi"]], 1, "Put OI", True)
 
     def chg_col(col, pe, ce, pe_t, ce_t):
-        for ser, sign, txt in ((pe, -1, pe_t), (ce, 1, ce_t)):
+        for ser, sign, txt in ((ce, -1, ce_t), (pe, 1, pe_t)):          # CALL on the left, PUT on the right
             v = ser.fillna(0).to_numpy(float)
-            bars(col, sign * np.abs(v), [UP if x > 0 else DN if x < 0 else "#8b95a7" for x in v], txt, col, "PE" if sign < 0 else "CE")
+            bars(col, sign * np.abs(v), [UP if x > 0 else DN if x < 0 else "#8b95a7" for x in v], txt, col, "CE" if sign < 0 else "PE")
     sgn = lambda v, f: ("" if not np.isfinite(v) else f(v))
     chg_col(2, w["PE_pct"], w["CE_pct"],
             [sgn(p, lambda v: f"{v:+.1f}%") + sgn(c_, lambda v: f" ({fp_k(v)})") for p, c_ in zip(w["PE_pct"], w["PE_chg"])],
             [sgn(p, lambda v: f"{v:+.1f}%") + sgn(c_, lambda v: f" ({fp_k(v)})") for p, c_ in zip(w["CE_pct"], w["CE_chg"])])
-    bars(3, -w["PE_iv"].fillna(0), GREEN, [sgn(v, lambda x: f"{x:.1f}") for v in w["PE_iv"]], 3, "Put IV")
-    bars(3, w["CE_iv"].fillna(0), RED, [sgn(v, lambda x: f"{x:.1f}") for v in w["CE_iv"]], 3, "Call IV")
+    bars(3, -w["CE_iv"].fillna(0), RED, [sgn(v, lambda x: f"{x:.1f}") for v in w["CE_iv"]], 3, "Call IV")
+    bars(3, w["PE_iv"].fillna(0), GREEN, [sgn(v, lambda x: f"{x:.1f}") for v in w["PE_iv"]], 3, "Put IV")
     chg_col(4, w["PE_ivchg"], w["CE_ivchg"], [sgn(v, lambda x: f"{x:+.2f}") for v in w["PE_ivchg"]], [sgn(v, lambda x: f"{x:+.2f}") for v in w["CE_ivchg"]])
     for c_ in range(1, 5):
         fig.add_hline(y=atm, line=dict(color="#ffd54f", width=1.4, dash="dot"), row=1, col=c_)
@@ -10743,6 +10795,8 @@ def oc_figure(w, spot, atm, title):
         m_ = m_ if m_ > 0 else 1.0
         fig.update_xaxes(range=[-m_ * pad, m_ * pad], row=1, col=c_)
     fig.update_annotations(font=dict(size=14, color="#cfd8e3"))
+    fig.add_annotation(xref="paper", yref="paper", x=0.0, y=-0.02, showarrow=False, xanchor="left", yanchor="top",
+                       text="Left = CALL · Right = PUT · change panels: green = increase, red = decrease", font=dict(size=12, color="#9aa7bd"))
     return fig
 
 
@@ -10775,7 +10829,7 @@ def oc_panel():
         return
     cur, spot = o["cur"], float(o["spot"] or 0)
     base = oc_baseline(o, P["mode"], P["mins"])
-    t_ = oc_table(cur, base, P["mode"])
+    t_ = oc_table(cur, base, P["mode"], o["hist"][0][1] if len(o["hist"]) >= 2 else None)
     ks = np.sort(t_["strike"].unique())
     atm = float(ks[np.argmin(np.abs(ks - spot))])
     ia = int(np.where(ks == atm)[0][0])
@@ -10802,7 +10856,7 @@ def oc_panel():
     if base is None and not P["mode"].startswith("Previous day"):
         st.caption("⏳ Changes appear after the second snapshot (a baseline is needed) - keep it running.")
     st.caption(f"Last update {o['ts'].strftime('%H:%M:%S')} IST · {len(o['hist'])} snapshots · changes vs **{P['mode']}**" + (" · ⚠ DEMO DATA (synthetic)" if P["demo"] else "")
-               + ("  ·  IV change needs a snapshot baseline (not available vs previous day)." if P["mode"].startswith("Previous day") else ""))
+               + ("  ·  IV change is vs the first snapshot (no previous-day IV)." if P["mode"].startswith("Previous day") else ""))
     ttl = f"{P['name']} · spot {spot:,.2f} · expiry {P['expiry']} · OI & IV by strike" + (" (DEMO)" if P["demo"] else "")
     plot(oc_figure(w, spot, atm, ttl), "oc_fig", export=False)
     show = w[["CE_ltp", "CE_iv", "CE_ivchg", "CE_pct", "CE_chg", "CE_oi", "strike", "PE_oi", "PE_chg", "PE_pct", "PE_ivchg", "PE_iv", "PE_ltp"]].copy()
