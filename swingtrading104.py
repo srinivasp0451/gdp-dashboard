@@ -1782,6 +1782,309 @@ STRATS = {
                                                        ("wait", "Max bars to wait for the pull-back", 10), ("flo", "Fib zone start", 0.382), ("fhi", "Fib zone end", 0.618)] + _AUTO),
     "Range Breakout + FVG": (st_rb_fvg, [("n", "Range length (bars)", 20), ("tight", "Max range width (× ATR, 0 = any)", 6.0), ("slf", "SL position in range", 0.5)] + _AUTO),
 }
+# ----------------------------------------------------------------------------
+# Footprint / order-flow strategy: delta, stacked imbalances, previous-day volume profile (HVN / LVN), delta flip at an LVN
+# NOTE: free data sources (Yahoo / Dhan history) have no tick data, so bid / ask volume per price is ESTIMATED from each candle's OHLCV:
+# the candle is walked O→L→H→C (up candle) or O→H→L→C (down candle), the volume of each leg is spread over the price levels it crosses, and
+# up-legs count as buying (ask lifted), down-legs as selling (bid hit). Treat it as an approximation of real footprint data.
+# ----------------------------------------------------------------------------
+FP_NAME = "Footprint LVN Delta Flip"
+FP_FLIP_MODES = ["N × average |delta|", "Absolute delta", "Either (absolute OR N×)", "Both (absolute AND N×)"]
+FP_MEASURES = ["Flip candle's delta", "Swing in delta (this − previous candle)"]
+FP_TRIG = ["Price crosses flip candle high / low (enter at that level)", "Candle closes beyond flip candle high / low (enter next open)"]
+FP_DIR = ["Either side the flip candle is broken", "Only in the direction of the flip candle's delta"]
+FP_SLB = ["Flip candle", "Previous candle (before the flip candle)", "Wider of the two"]
+FP_SCHEMA = [
+    ("flip_mode", "Delta flip size by", FP_FLIP_MODES), ("nx", "N × average |delta|", 2.0), ("dabs", "Absolute delta (volume units)", 20000.0),
+    ("avg_len", "Average |delta| over N candles", 20), ("measure", "Flip size measured as", FP_MEASURES),
+    ("bins", "Volume-profile price bins", 60), ("sess", "Profile session start (IST)", ["09:15", "09:30", "10:00", "00:00"]),
+    ("hvn_pct", "HVN: node volume ≥ % of POC", 60.0), ("lvn_pct", "LVN: node volume ≤ % of POC", 45.0),
+    ("tol", "Price 'near' LVN: distance (× ATR)", 0.25), ("wait", "Look for the flip within N candles of the LVN touch", 1),
+    ("valid", "Entry valid for N candles after the flip candle", 5), ("trig", "Entry trigger", FP_TRIG), ("dirrule", "Direction", FP_DIR),
+    ("buf", "Entry buffer beyond the flip candle (points)", 0.0), ("imb", "Imbalance ratio (ask vs bid one level below)", 3.0),
+    ("minfrac", "Min volume at a level (fraction of candle volume)", 0.02), ("stack", "Stacked imbalance: consecutive levels", 3),
+    ("need_stack", "Require a stacked imbalance in the trade direction on the flip candle", False), ("step", "Footprint price step (0 = auto)", 0.0),
+    ("slbase", "Stop-loss basis", FP_SLB), ("slbuf", "SL buffer (× ATR)", 0.1),
+    ("auto", "Use the footprint candle SL (off = sidebar / tab SL)", True), ("rr_on", "Target = reward : risk of that SL (off = sidebar / tab target)", True),
+    ("rr", "Reward : risk", 2.0),
+]
+
+
+def fp_nice(x):
+    if not np.isfinite(x) or x <= 0:
+        return 1.0
+    e = 10 ** np.floor(np.log10(x))
+    return float(min((1, 2, 2.5, 5, 10), key=lambda m_: abs(m_ * e - x)) * e)
+
+
+def fp_vol(X):
+    """Volume array; indices have none on Yahoo -> proxy = candle range scaled to ~100k for an average candle."""
+    v = np.nan_to_num(X.v.copy(), nan=0.0)
+    if v.sum() <= 0:
+        rg = X.h - X.l
+        m = float(np.mean(rg[rg > 0])) if (rg > 0).any() else 1.0
+        return rg / m * 100000.0, True
+    return v, False
+
+
+def fp_cells(X, step):
+    cache = X.__dict__.setdefault("_fp", {})
+    key = ("cells", round(float(step), 10))
+    if key in cache:
+        return cache[key]
+    vol, proxy = fp_vol(X)
+    n = X.n
+    kL = np.floor(X.l / step + 1e-9).astype(np.int64)
+    kH = np.maximum(np.floor(X.h / step - 1e-9).astype(np.int64), kL)
+    buys, sells = [None] * n, [None] * n
+    btot, stot = np.zeros(n), np.zeros(n)
+    for i in range(n):
+        v = float(vol[i])
+        nl = int(kH[i] - kL[i] + 1)
+        o, h, l, c = X.o[i], X.h[i], X.l[i], X.c[i]
+        if v <= 0 or not np.isfinite(v):
+            buys[i], sells[i] = np.zeros(nl), np.zeros(nl)
+            continue
+        if h - l <= 0 or nl > 800:
+            frac = 0.5 if h - l <= 0 else float(np.clip((c - l) / (h - l), 0, 1))
+            b = np.zeros(max(nl, 1)); s = np.zeros(max(nl, 1))
+            b[:] = v * frac / len(b); s[:] = v * (1 - frac) / len(s)
+            buys[i], sells[i] = b, s
+            btot[i], stot[i] = b.sum(), s.sum()
+            continue
+        pts = (o, l, h, c) if c >= o else (o, h, l, c)
+        ln = np.array([abs(pts[1] - pts[0]), abs(pts[2] - pts[1]), abs(pts[3] - pts[2])])
+        w = ln / ln.sum() if ln.sum() > 0 else np.full(3, 1 / 3)
+        lo_e = (kL[i] + np.arange(nl)) * step
+        hi_e = lo_e + step
+        b, s = np.zeros(nl), np.zeros(nl)
+        for q in range(3):
+            a_, b_ = min(pts[q], pts[q + 1]), max(pts[q], pts[q + 1])
+            if b_ - a_ <= 0:
+                continue
+            ov = np.clip(np.minimum(hi_e, b_) - np.maximum(lo_e, a_), 0, None) / (b_ - a_)
+            if pts[q + 1] > pts[q]:
+                b += v * w[q] * ov
+            else:
+                s += v * w[q] * ov
+        buys[i], sells[i] = b, s
+        btot[i], stot[i] = b.sum(), s.sum()
+    out = dict(kL=kL, kH=kH, step=float(step), buys=buys, sells=sells, btot=btot, stot=stot, delta=btot - stot, vol=vol, proxy=proxy)
+    cache[key] = out
+    return out
+
+
+def fp_imbalances(cells, ratio, minfrac, stack):
+    n = len(cells["buys"])
+    step, kL = cells["step"], cells["kL"]
+    nb, ns = np.zeros(n, np.int16), np.zeros(n, np.int16)
+    stacks, pts = [[] for _ in range(n)], [([], []) for _ in range(n)]
+    for i in range(n):
+        b, s = cells["buys"][i], cells["sells"][i]
+        nl = len(b)
+        if nl < 2:
+            continue
+        minv = minfrac * cells["vol"][i]
+        ask, bid = np.zeros(nl, bool), np.zeros(nl, bool)
+        ask[1:] = (b[1:] >= ratio * np.maximum(s[:-1], 1e-9)) & (b[1:] >= minv)
+        bid[:-1] = (s[:-1] >= ratio * np.maximum(b[1:], 1e-9)) & (s[:-1] >= minv)
+        pts[i] = (list((kL[i] + np.flatnonzero(ask) + 0.5) * step), list((kL[i] + np.flatnonzero(bid) + 0.5) * step))
+        for flag, side in ((ask, "buy"), (bid, "sell")):
+            j = 0
+            while j < nl:
+                if flag[j]:
+                    k = j
+                    while k + 1 < nl and flag[k + 1]:
+                        k += 1
+                    if k - j + 1 >= stack:
+                        stacks[i].append((side, (kL[i] + j) * step, (kL[i] + k + 1) * step))
+                        if side == "buy":
+                            nb[i] += 1
+                        else:
+                            ns[i] += 1
+                    j = k + 1
+                else:
+                    j += 1
+    return dict(nbuy=nb, nsell=ns, stacks=stacks, pts=pts)
+
+
+def fp_profiles(X, bins, hvn_pct, lvn_pct, sess="09:15", va=70.0):
+    """One profile per trading day: fixed range = previous trading day <sess> → this day <sess> (no look-ahead)."""
+    cache = X.__dict__.setdefault("_fp", {})
+    key = ("prof", int(bins), float(hvn_pct), float(lvn_pct), sess)
+    if key in cache:
+        return cache[key]
+    vol, _ = fp_vol(X)
+    out = {}
+    if X.n < 3 or TF_MIN.get(X.tf, 1) >= 1440:
+        cache[key] = out
+        return out
+    tz = X.t.tz
+    days = list(dict.fromkeys(X.dates))
+    hh, mm = (int(x) for x in sess.split(":"))
+
+    def at(d):
+        t = pd.Timestamp(d)
+        return t.tz_localize(tz) + pd.Timedelta(hours=hh, minutes=mm) if tz is not None else t + pd.Timedelta(hours=hh, minutes=mm)
+    for di in range(1, len(days)):
+        t0, t1 = at(days[di - 1]), at(days[di])
+        m = (X.t >= t0) & (X.t < t1)
+        if m.sum() < 3:
+            continue
+        lo_, hi_ = float(X.l[m].min()), float(X.h[m].max())
+        if hi_ <= lo_:
+            continue
+        edges = np.linspace(lo_, hi_, int(bins) + 1)
+        L_, H_, V_ = X.l[m], X.h[m], vol[m]
+        rg = np.maximum(H_ - L_, 1e-12)
+        ov = np.clip(np.minimum(H_[:, None], edges[None, 1:]) - np.maximum(L_[:, None], edges[None, :-1]), 0, None) / rg[:, None]
+        prof = (ov * V_[:, None]).sum(0)
+        if prof.sum() <= 0:
+            continue
+        mid = (edges[:-1] + edges[1:]) / 2
+        sm = np.convolve(np.pad(prof, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+        poc_i = int(np.argmax(prof))
+        pmax = float(sm.max())
+        hv, lv = [], []
+        for j in range(1, len(sm) - 1):
+            if sm[j] >= sm[j - 1] and sm[j] > sm[j + 1] and sm[j] >= hvn_pct / 100 * pmax:
+                hv.append(float(mid[j]))
+            if sm[j] <= sm[j - 1] and sm[j] < sm[j + 1] and sm[j] <= lvn_pct / 100 * pmax:
+                lv.append(float(mid[j]))
+        order, tot, acc, lo_i, hi_i = prof.sum(), prof[poc_i], poc_i, poc_i, poc_i
+        while tot < va / 100 * order and (lo_i > 0 or hi_i < len(prof) - 1):
+            up = prof[hi_i + 1] if hi_i + 1 < len(prof) else -1
+            dn = prof[lo_i - 1] if lo_i - 1 >= 0 else -1
+            if up >= dn:
+                hi_i += 1
+                tot += prof[hi_i]
+            else:
+                lo_i -= 1
+                tot += prof[lo_i]
+        out[days[di]] = dict(edges=edges, prof=prof, mid=mid, poc=float(mid[poc_i]), vah=float(edges[hi_i + 1]), val=float(edges[lo_i]), hvn=hv, lvn=lv,
+                             t0=t0, t1=t1)
+    cache[key] = out
+    return out
+
+
+def fp_prepare(X, p):
+    """Everything the strategy / chart needs for one parameter set. Memoised on X (cells by step, profiles by their parameters)."""
+    n = X.n
+    atr = X.atr(14)
+    if p.get("step", 0) and p["step"] > 0:
+        step = float(p["step"])
+    else:
+        rg = X.h - X.l
+        step = fp_nice(float(np.nanmedian(rg[rg > 0])) / 6 if (rg > 0).any() else 1.0)
+    cells = fp_cells(X, step)
+    imb = fp_imbalances(cells, float(p["imb"]), float(p["minfrac"]), int(p["stack"]))
+    prof = fp_profiles(X, int(p["bins"]), float(p["hvn_pct"]), float(p["lvn_pct"]), p["sess"])
+    d = cells["delta"]
+    ad = np.abs(d)
+    avg = pd.Series(ad).rolling(int(p["avg_len"]), min_periods=3).mean().shift(1).to_numpy()
+    prevd = np.r_[np.nan, d[:-1]]
+    size = np.abs(d) if p["measure"] == FP_MEASURES[0] else np.abs(d - prevd)
+    with np.errstate(invalid="ignore"):
+        ok_nx = size >= p["nx"] * avg
+        ok_abs = size >= p["dabs"]
+    mode = p["flip_mode"]
+    ok = ok_nx if mode == FP_FLIP_MODES[0] else ok_abs if mode == FP_FLIP_MODES[1] else (ok_nx | ok_abs) if mode == FP_FLIP_MODES[2] else (ok_nx & ok_abs)
+    flip = (np.sign(d) * np.sign(prevd) < 0) & ok
+    # near an LVN of that day's profile
+    near, near_lvl = np.zeros(n, bool), np.full(n, np.nan)
+    for i in range(n):
+        pr = prof.get(X.dates[i])
+        if not pr or not pr["lvn"]:
+            continue
+        tol = p["tol"] * atr[i] if np.isfinite(atr[i]) else X.c[i] * 0.001
+        lv = np.asarray(pr["lvn"])
+        hit = (lv - tol <= X.h[i]) & (lv + tol >= X.l[i])
+        if hit.any():
+            near[i] = True
+            cand = lv[hit]
+            near_lvl[i] = cand[np.argmin(np.abs(cand - (X.h[i] + X.l[i]) / 2))]
+    sig, px, sl = np.zeros(n, np.int8), np.full(n, np.nan), np.full(n, np.nan)
+    ev = []
+    i, wait, valid = 1, int(p["wait"]), int(p["valid"])
+    touch = p["trig"] == FP_TRIG[0]
+    buf = float(p["buf"])
+    while i < n - 1:
+        if not near[i]:
+            i += 1
+            continue
+        F = next((i + w for w in range(1, wait + 1) if i + w < n and flip[i + w]), None)
+        if F is None:
+            i += 1
+            continue
+        sg = 1 if d[F] > 0 else -1
+        HF, LF = X.h[F], X.l[F]
+        found = None
+        for k in range(F + 1, min(n, F + 1 + valid)):
+            either = p["dirrule"] == FP_DIR[0]
+            al, as_ = either or sg > 0, either or sg < 0
+            if p["need_stack"]:
+                al = al and imb["nbuy"][F] > 0
+                as_ = as_ and imb["nsell"][F] > 0
+            if touch:
+                lh, sh_ = (X.h[k] >= HF + buf) and al, (X.l[k] <= LF - buf) and as_
+            else:
+                lh, sh_ = (X.c[k] > HF + buf) and al, (X.c[k] < LF - buf) and as_
+            if lh and sh_:
+                lh, sh_ = sg > 0, sg < 0
+            if lh or sh_:
+                side = 1 if lh else -1
+                ep = (max(X.o[k], HF + buf) if side == 1 else min(X.o[k], LF - buf)) if touch else X.c[k]
+                found = (k, side, ep)
+                break
+        if found is None:
+            i = F
+            continue
+        k, side, ep = found
+        a = atr[F] if np.isfinite(atr[F]) else 0.0
+        pv = max(F - 1, 0)
+        if side == 1:
+            base = LF if p["slbase"] == FP_SLB[0] else X.l[pv] if p["slbase"] == FP_SLB[1] else min(LF, X.l[pv])
+            s_ = base - p["slbuf"] * a
+        else:
+            base = HF if p["slbase"] == FP_SLB[0] else X.h[pv] if p["slbase"] == FP_SLB[1] else max(HF, X.h[pv])
+            s_ = base + p["slbuf"] * a
+        if side * (ep - s_) <= 0:
+            s_ = np.nan
+        sig[k] = side
+        if touch:
+            px[k] = ep
+        sl[k] = s_
+        ev.append(dict(near=i, flip=F, entry=k, side=side, lvn=float(near_lvl[i]), flip_delta=float(d[F]), hi=float(HF), lo=float(LF), px=float(ep), sl=float(s_),
+                       touch=bool(touch)))
+        i = k + 1
+    # state of the latest candles (for the live view)
+    status = "Waiting - price is not near an LVN"
+    last = n - 1
+    if near[last]:
+        status = f"Price is near LVN {near_lvl[last]:g} - waiting for a delta flip candle"
+    elif last >= 1 and near[last - 1] and not flip[last]:
+        status = f"Near an LVN one candle ago - no delta flip yet"
+    for e in ev[-1:]:
+        if e["entry"] >= n - 1 - valid:
+            status = f"Last setup: {'LONG' if e['side'] == 1 else 'SHORT'} triggered at {e['px']:g}"
+    pocs = np.full(n, np.nan)
+    for i in range(n):
+        pr = prof.get(X.dates[i])
+        if pr:
+            pocs[i] = pr["poc"]
+    return dict(step=step, cells=cells, imb=imb, prof=prof, delta=d, flip=flip, near=near, near_lvl=near_lvl, sig=sig, px=px, sl=sl, events=ev,
+                status=status, poc=pocs, proxy=cells["proxy"])
+
+
+def st_footprint(X, p):
+    fp = fp_prepare(X, p)
+    info = {"POC (previous day profile)": (fp["poc"], 1), "_sl": (fp["sl"], 0), "_px": (fp["px"], 0)}
+    return fp["sig"], info, {"Delta": fp["delta"]}
+
+
+STRATS[FP_NAME] = (st_footprint, FP_SCHEMA)
+
+
 ACT = ["Buy", "Sell", "None"]
 STRADDLE = "Straddle / Strangle (CE + PE)"
 IMMEDIATE = {
@@ -1981,6 +2284,11 @@ def build_signals(X, cfg, start):
         sig, info, gap = STRATS[name][0](X, P[name])
         if "_sl" in info and P[name].get("auto"):
             X.strat_sl, X.strat_rr = np.asarray(info["_sl"][0], float), float(P[name].get("rr", 2.0))
+        if name == FP_NAME:
+            if P[name].get("auto") and not P[name].get("rr_on", True):
+                X.strat_rr = None                       # target comes from the sidebar / tab target settings instead of a fixed reward : risk
+            pxa = np.asarray(info["_px"][0], float) if "_px" in info else None
+            px = pxa if pxa is not None and np.isfinite(pxa).any() else None
     sig = apply_filters(X, sig, info, cfg["flt"])
     if cfg["flip"]:
         sig = -sig
@@ -2198,8 +2506,8 @@ def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
     if cfg.get("prem_native") and sl is not None and sl <= 0.05 and side == 1:     # option premium can't go below zero: SL wider than the premium
         sl = 0.05
     tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig, q)
-    if own:
-        tg, disp = entry + side * float(X.strat_rr or 2.0) * abs(entry - sl), False
+    if own and X.strat_rr is not None:
+        tg, disp = entry + side * float(X.strat_rr) * abs(entry - sl), False
     i = i_sig
     a = _atr_at(cfg, X, i)
     R = abs(entry - sl) if sl is not None else (a or cfg["sl_pts"])
@@ -5779,7 +6087,8 @@ def fig_png(fg, width=11.0, height=6.0):
     xs_ref = None
     if candles:
         c0 = candles[0]
-        xs_ref = pd.to_datetime(pd.Series(list(c0.x)))
+        _cat = len(c0.x) > 0 and isinstance(c0.x[0], str)
+        xs_ref = pd.Series(list(c0.x)) if _cat else pd.to_datetime(pd.Series(list(c0.x)))
         n = len(xs_ref)
         for i in range(n):
             o_, h_, l_, c_ = c0.open[i], c0.high[i], c0.low[i], c0.close[i]
@@ -5789,12 +6098,17 @@ def fig_png(fg, width=11.0, height=6.0):
         ax.set_xlim(-1, n + max(2, int(0.03 * n)))
         step = max(1, n // 8)
         ticks = list(range(0, n, step))
-        fmt = "%d-%b-%y" if (xs_ref.iloc[-1] - xs_ref.iloc[0]).days > 5 else "%d-%b %H:%M"
+        fmt = "%d-%b-%y" if (not _cat and (xs_ref.iloc[-1] - xs_ref.iloc[0]).days > 5) else "%d-%b %H:%M"
         ax.set_xticks(ticks)
-        ax.set_xticklabels([xs_ref.iloc[i].strftime(fmt) for i in ticks], rotation=20, ha="right", fontsize=7)
+        ax.set_xticklabels([str(xs_ref.iloc[i]) if _cat else xs_ref.iloc[i].strftime(fmt) for i in ticks], rotation=20, ha="right", fontsize=7)
         xv = xs_ref.values
+        lab2i = {str(v): i for i, v in enumerate(c0.x)} if _cat else {}
 
         def px(v):
+            if isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool):
+                return float(v)
+            if str(v) in lab2i:
+                return float(lab2i[str(v)])
             try:
                 return float(np.searchsorted(xv, np.datetime64(pd.Timestamp(v).tz_localize(None) if pd.Timestamp(v).tzinfo else pd.Timestamp(v))))
             except Exception:  # noqa
@@ -5891,7 +6205,7 @@ def fig_docx(fg, title, info=None, table=None):
 def fig_register(fg, key, title=None):
     """Remember the candlestick charts drawn in the current tab so 'Export all charts' can put them in one Word file."""
     try:
-        if not any(t.type == "candlestick" for t in fg.data):
+        if not callable(fg) and not any(t.type == "candlestick" for t in fg.data):
             return
         ttl = title or (fg.layout.title.text if fg.layout.title and fg.layout.title.text else key)
         st.session_state.setdefault("_figreg", {}).setdefault(st.session_state.get("_grp", "misc"), {})[key] = (fg, str(ttl))
@@ -5907,7 +6221,12 @@ def figs_docx(items, group):
     doc.add_paragraph(f"Generated {datetime.now().strftime('%d-%b-%Y %H:%M')} IST · {len(items)} chart(s) · for study only, not investment advice.")
     for i_, (fg, ttl) in enumerate(items, 1):
         doc.add_heading(f"{i_}. {ttl[:110]}", level=2)
-        doc.add_picture(io.BytesIO(fig_png(fg)), width=Inches(6.5))
+        try:
+            if callable(fg):          # chart that was not drawn on screen (display cap) - built now
+                fg = fg()
+            doc.add_picture(io.BytesIO(fig_png(fg)), width=Inches(6.5))
+        except Exception as e:  # noqa
+            doc.add_paragraph(f"(chart could not be rendered: {type(e).__name__})")
     bio = io.BytesIO()
     doc.save(bio)
     return bio.getvalue()
@@ -5922,11 +6241,10 @@ def doc_all_btn(group):
         import docx  # noqa: F401
     except Exception:  # noqa
         return
-    cap = 60
     nm = re.sub(r"[^A-Za-z0-9]+", "_", group).strip("_") or "charts"
-    st.download_button(f"📚 Export all {min(len(items), cap)} candlestick chart(s) of this tab to one Word file", data=lambda: figs_docx(items[:cap], group),
+    st.download_button(f"📚 Export all {len(items)} candlestick chart(s) of this tab to one Word file", data=lambda: figs_docx(items, group),
                        file_name=f"{nm}_charts.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                       key=f"docall_{nm}", help=f"Builds the picture of every chart (≈0.5 s each){'; capped at 60' if len(items) > cap else ''}.")
+                       key=f"docall_{nm}", help="Builds the picture of every chart in this tab, including ones not drawn on screen (≈0.5 s each, so a long list takes a while).")
 
 
 def tabrun(group, fn, *a):
@@ -9611,17 +9929,22 @@ def tab_patterns(cfg):
         else:
             idxs = list(range(len(view)))
         if len(idxs) > 40:
-            st.warning(f"{len(idxs)} charts requested - drawing the first 40 only.")
+            st.warning(f"{len(idxs)} charts requested - drawing the first 40 on screen only (the Word export button below still includes all of them).")
             idxs = idxs[:40]
     else:
         idxs = []
+    def _ps_build(r_):
+        df_ = R["data"][r_["Ticker"]]
+        return ca_figure(df_, Ctx(df_, R["tf"], int(R["P"]["k"])), 0, {}, f"{r_['Ticker']} ({R['tf']}) - {r_['Pattern']}", r_["Ticker"], R["tf"],
+                         show_bars=max(120, int(R["P"]["lookback"])), height=520, patterns=[r_["_p"]])
+    # the Word export covers EVERY matching row, also the ones not drawn on screen (screen cap = 40)
+    for n_, r_ in enumerate(view):
+        fig_register(lambda r_=r_: _ps_build(r_), f"ps_ch_{n_}_{slug(r_['Ticker'])}", f"{r_['Ticker']} ({R['tf']}) - {r_['Pattern']} · {r_['Status']}")
     for n_, r_ in [(i_, view[i_]) for i_ in idxs]:
         df = R["data"][r_["Ticker"]]
-        X = Ctx(df, R["tf"], int(R["P"]["k"]))
         st.markdown(f"##### {PAT_ICON.get(r_['_p']['bias'], '🟣')} {r_['Ticker']} - {r_['Pattern']} · {r_['Status']}")
         st.caption(r_["Details"])
-        fg = ca_figure(df, X, 0, {}, f"{r_['Ticker']} ({R['tf']}) - {r_['Pattern']}", r_["Ticker"], R["tf"],
-                       show_bars=max(120, int(R["P"]["lookback"])), height=520, patterns=[r_["_p"]])
+        fg = _ps_build(r_)
         plot(fg, f"ps_ch_{n_}_{slug(r_['Ticker'])}", ns="ps_", sym=r_["Ticker"], df=df, tf=R["tf"], k=int(R["P"]["k"]))
     if R["errs"]:
         with st.expander(f"{len(R['errs'])} tickers could not be loaded"):
@@ -9951,6 +10274,11 @@ def tab_similar(cfg):
                 idxs.append(i_)
     else:
         idxs = list(range(len(rows)))
+    for i_, x in enumerate(rows):   # Word export covers every row, also those beyond the 25 drawn on screen
+        fig_register(lambda x=x: ss_now_fig(R["data"][x["Ticker"]], R["tf"], x, f"{x['Ticker']} ({R['tf']}) - current set-up with entry / SL / target"),
+                     f"ss_now_{i_}_{slug(x['Ticker'])}", f"{x['Ticker']} - {x['Direction']} · sim {x['Similarity %']:.0f}% · entry {x['Entry']:g} / SL {x['SL']:g} / target {x['Target']:g}")
+    if len(idxs) > 25:
+        st.warning(f"{len(idxs)} charts requested - drawing the first 25 on screen only (the Word export button below still includes all of them).")
     idxs = idxs[:25]
     watch = st.checkbox("🔔 Watch live prices for the plotted set-ups - alert when entry / SL / target is reached (needs Sound alerts ticked in the sidebar for the beep)",
                         value=False, key="ss_watch")
@@ -9998,6 +10326,541 @@ def tab_similar(cfg):
     st.caption("Statistical look-alike search on past price action - similar set-ups raise the odds but never guarantee the outcome. Educational, not investment advice.")
 
 
+# ----------------------------------------------------------------------------
+# Footprint tab: chart (candles + delta + cumulative delta + stacked imbalances + previous-day volume profile / HVN / LVN) + backtest + live
+# ----------------------------------------------------------------------------
+def fp_k(v):
+    v = float(v)
+    return f"{v / 1000:.1f}k" if abs(v) >= 1000 else f"{v:.0f}"
+
+
+def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=True, trades=None, title="", height=980):
+    from plotly.subplots import make_subplots
+    n = X.n
+    i0 = max(0, n - int(show_bars))
+    idx = np.arange(i0, n)
+    lab = [fmt_ts(t_)[5:16] for t_ in X.t[i0:]]
+    pos = {int(i): j for j, i in enumerate(idx)}
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.62, 0.2, 0.18],
+                        subplot_titles=("Price · volume profile (previous day 09:15 → today 09:15) · stacked imbalances", "Buyers vs sellers & delta (◆ = delta flip)", "Cumulative delta"))
+    op = 0.55 if cells_n else 1.0
+    fig.add_trace(go.Candlestick(x=lab, open=X.o[i0:], high=X.h[i0:], low=X.l[i0:], close=X.c[i0:], name="Price", showlegend=False, whiskerwidth=0.5, opacity=op,
+                                 increasing=dict(line=dict(color="#2ebd85", width=1), fillcolor="#2ebd85"),
+                                 decreasing=dict(line=dict(color="#f6465d", width=1), fillcolor="#f6465d")), row=1, col=1)
+    # --- volume profiles (one per day, drawn from that day's first candle) -------------------------------------------------
+    days = [d_ for d_ in dict.fromkeys(X.dates[i0:]) if d_ in fp["prof"]][-int(prof_days):]
+    for d_ in days:
+        ii = [i for i in idx if X.dates[i] == d_]
+        if not ii:
+            continue
+        s_, e_ = pos[ii[0]], pos[ii[-1]]
+        pr = fp["prof"][d_]
+        wmax = max(5.0, 0.35 * (e_ - s_ + 1))
+        pm = float(pr["prof"].max())
+        hv, lv = np.asarray(pr["hvn"]), np.asarray(pr["lvn"])
+        for j in range(len(pr["prof"])):
+            lo_, hi_ = pr["edges"][j], pr["edges"][j + 1]
+            mid = pr["mid"][j]
+            col = "rgba(255,215,0,0.55)" if abs(mid - pr["poc"]) < 1e-9 else \
+                  "rgba(255,152,0,0.55)" if len(lv) and np.min(np.abs(lv - mid)) <= (hi_ - lo_) / 1.5 else \
+                  "rgba(66,165,245,0.45)" if len(hv) and np.min(np.abs(hv - mid)) <= (hi_ - lo_) / 1.5 else "rgba(150,160,180,0.22)"
+            fig.add_shape(type="rect", x0=s_ - 0.5, x1=s_ - 0.5 + wmax * float(pr["prof"][j]) / pm, y0=lo_, y1=hi_, fillcolor=col, line=dict(width=0), layer="below",
+                          row=1, col=1)
+        xl = [lab[s_], lab[e_]]
+        for lvl, nm, colr, dash, w_ in [(pr["poc"], "POC", "#ffd700", "solid", 1.6), (pr["vah"], "VAH", "#ffd700", "dot", 1), (pr["val"], "VAL", "#ffd700", "dot", 1)] + \
+                [(v_, "HVN", "#42a5f5", "solid", 1.2) for v_ in pr["hvn"]] + [(v_, "LVN", "#ff9800", "dash", 1.6) for v_ in pr["lvn"]]:
+            fig.add_trace(go.Scatter(x=xl, y=[lvl, lvl], mode="lines+text", line=dict(color=colr, width=w_, dash=dash), text=["", f"{nm} {lvl:,.1f}"], textposition="middle left",
+                                     textfont=dict(color=colr, size=11), showlegend=False, hovertemplate=f"{nm} {lvl:,.2f}<extra></extra>"), row=1, col=1)
+    # --- stacked imbalances (and single ones when cell view is on) ---------------------------------------------------------
+    bx, by, sx, sy = [], [], [], []
+    for i in idx:
+        for side, plo, phi in fp["imb"]["stacks"][i]:
+            (bx if side == "buy" else sx).extend([lab[pos[i]]] * 2)
+            (by if side == "buy" else sy).extend([plo + (phi - plo) * 0.25, plo + (phi - plo) * 0.75])
+    if bx:
+        fig.add_trace(go.Scatter(x=bx, y=by, mode="markers", name="Stacked buy imbalance", marker=dict(symbol="square", size=7, color="#00e676", line=dict(width=1, color="#003d1a"))), row=1, col=1)
+    if sx:
+        fig.add_trace(go.Scatter(x=sx, y=sy, mode="markers", name="Stacked sell imbalance", marker=dict(symbol="square", size=7, color="#ff1744", line=dict(width=1, color="#4a0010"))), row=1, col=1)
+    # --- footprint numbers (bid × ask) for the last N candles ---------------------------------------------------------------
+    if cells_n:
+        cx, cy, ct, ix, iy, it, jx, jy, jt = [], [], [], [], [], [], [], [], []
+        step, kL = fp["cells"]["step"], fp["cells"]["kL"]
+        for i in idx[-int(cells_n):]:
+            b, s = fp["cells"]["buys"][i], fp["cells"]["sells"][i]
+            ap, bp = fp["imb"]["pts"][i]
+            for j in range(len(b)):
+                y = (kL[i] + j + 0.5) * step
+                txt = f"{fp_k(s[j])}×{fp_k(b[j])}"
+                if any(abs(y - q) < step * 0.01 for q in ap):
+                    ix.append(lab[pos[i]]); iy.append(y); it.append(txt)
+                elif any(abs(y - q) < step * 0.01 for q in bp):
+                    jx.append(lab[pos[i]]); jy.append(y); jt.append(txt)
+                else:
+                    cx.append(lab[pos[i]]); cy.append(y); ct.append(txt)
+        for xx, yy, tt, colr, nm in ((cx, cy, ct, "#cfd8e3", "bid × ask"), (ix, iy, it, "#00e676", "ask imbalance"), (jx, jy, jt, "#ff5252", "bid imbalance")):
+            if xx:
+                fig.add_trace(go.Scatter(x=xx, y=yy, mode="text", text=tt, textfont=dict(size=9, color=colr), name=nm, showlegend=False, hoverinfo="skip"), row=1, col=1)
+    # --- setups (near LVN → flip candle → entry) -----------------------------------------------------------------------------
+    for e in fp["events"]:
+        if e["entry"] < i0 or e["flip"] < i0 - 1:
+            continue
+        f_, k_ = pos.get(e["flip"], 0), pos.get(e["entry"], 0)
+        fig.add_shape(type="rect", x0=f_ - 0.45, x1=k_ + 0.45, y0=e["lo"], y1=e["hi"], line=dict(color="#ffee58", width=1, dash="dot"), fillcolor="rgba(255,238,88,0.08)", row=1, col=1)
+        up = e["side"] == 1
+        fig.add_trace(go.Scatter(x=[lab[k_]], y=[e["px"]], mode="markers", showlegend=False, marker=dict(symbol="triangle-up" if up else "triangle-down", size=13,
+                                 color="#00e676" if up else "#ff1744", line=dict(width=1, color="#fff")),
+                                 hovertemplate=f"{'LONG' if up else 'SHORT'} {e['px']:,.2f}<br>SL {e['sl']:,.2f}<br>LVN {e['lvn']:,.2f}<br>flip delta {e['flip_delta']:,.0f}<extra></extra>"), row=1, col=1)
+        if np.isfinite(e["sl"]):
+            fig.add_trace(go.Scatter(x=[lab[k_]], y=[e["sl"]], mode="markers", showlegend=False, marker=dict(symbol="x", size=9, color="#ff5252"), hovertemplate=f"SL {e['sl']:,.2f}<extra></extra>"), row=1, col=1)
+    if trades is not None and len(trades):
+        lset = set(lab)
+        ent = [(str(t_["Entry Time (IST)"])[5:16], t_["Entry Price"], t_["Side"]) for _, t_ in trades.iterrows() if str(t_["Entry Time (IST)"])[5:16] in lset]
+        ext = [(str(t_["Exit Time (IST)"])[5:16], t_["Exit Price"], f"{t_['Exit Reason']} {t_['Points']:+.1f}") for _, t_ in trades.iterrows() if str(t_["Exit Time (IST)"])[5:16] in lset]
+        if ent:
+            fig.add_trace(go.Scatter(x=[a for a, _, _ in ent], y=[b for _, b, _ in ent], mode="markers", name="Backtest entry",
+                                     marker=dict(symbol=["triangle-up" if "LONG" in str(c_).upper() or "BUY" in str(c_).upper() else "triangle-down" for _, _, c_ in ent], size=11, color="#ffffff", line=dict(width=1, color="#000"))), row=1, col=1)
+        if ext:
+            fig.add_trace(go.Scatter(x=[a for a, _, _ in ext], y=[b for _, b, _ in ext], mode="markers", name="Backtest exit", text=[c_ for _, _, c_ in ext],
+                                     marker=dict(symbol="circle", size=8, color="#ffa726", line=dict(width=1, color="#000")), hovertemplate="%{text}<extra></extra>"), row=1, col=1)
+    # --- delta panels ---------------------------------------------------------------------------------------------------------
+    c_ = fp["cells"]
+    fig.add_trace(go.Bar(x=lab, y=c_["btot"][i0:], name="Buyers (ask)", marker_color="rgba(0,230,118,0.55)", marker_line_width=0), row=2, col=1)
+    fig.add_trace(go.Bar(x=lab, y=-c_["stot"][i0:], name="Sellers (bid)", marker_color="rgba(255,82,82,0.55)", marker_line_width=0), row=2, col=1)
+    dl = c_["delta"][i0:]
+    fig.add_trace(go.Scatter(x=lab, y=dl, mode="lines+markers", name="Delta", line=dict(color="#ffffff", width=1.2), marker=dict(size=4, color=np.where(dl >= 0, "#00e676", "#ff5252"))), row=2, col=1)
+    fl = np.flatnonzero(fp["flip"][i0:])
+    if len(fl):
+        fig.add_trace(go.Scatter(x=[lab[j] for j in fl], y=dl[fl], mode="markers", name="Delta flip", marker=dict(symbol="diamond", size=11, color="#ffee58", line=dict(width=1, color="#000"))), row=2, col=1)
+    cd = pd.Series(c_["delta"]).groupby(X.dates).cumsum().to_numpy() if reset_cd else np.cumsum(c_["delta"])
+    fig.add_trace(go.Scatter(x=lab, y=cd[i0:], mode="lines", name="Cumulative delta", line=dict(color="#4dd0e1", width=2), fill="tozeroy", fillcolor="rgba(77,208,225,0.12)"), row=3, col=1)
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=height, title=dict(text=title, font=dict(size=16)),
+                      margin=dict(l=10, r=10, t=120, b=10), barmode="relative", legend=dict(orientation="h", y=1.075, x=0, font=dict(size=12)), xaxis_rangeslider_visible=False,
+                      font=dict(size=12))
+    fig.update_xaxes(type="category", nticks=10, gridcolor="rgba(255,255,255,0.05)")
+    fig.update_yaxes(side="right", gridcolor="rgba(255,255,255,0.05)")
+    return brighten(fig)
+
+
+FP_SL_OPTS = ["Candle based (flip / previous candle) - fixed", "Candle based + trail by points", "Candle based + trail behind previous candle",
+              "Fixed points", "Trailing points", "ATR based", "Trailing previous swing low / high"]
+FP_TG_OPTS = ["Reward : risk of the SL (1:2 default)", "Absolute points", "Up to the current swing high / low (next pivot)", "Trailing target (points, display only)",
+              "ATR based", "No target"]
+
+
+def fp_cfg(cfg, sym, tf, per, P, ui):
+    """Sidebar cfg + this tab's ticker / timeframe / footprint parameters / SL and target choices."""
+    c = copy.deepcopy(cfg)
+    P = dict(P)
+    slm, tgm = ui["sl"], ui["tg"]
+    P["auto"] = slm in FP_SL_OPTS[:3]
+    P["rr_on"] = tgm == FP_TG_OPTS[0]
+    P["rr"] = float(ui["rr"])
+    c.update(sym=sym, tf=tf, period=per, strategy=FP_NAME)
+    c["sp"] = {**c["sp"], FP_NAME: P}
+    c["sl_pts"], c["tg_pts"] = float(ui["sl_pts"]), float(ui["tg_pts"])
+    c["sl_mode"] = {FP_SL_OPTS[0]: "Custom points", FP_SL_OPTS[1]: "Trailing SL (points)", FP_SL_OPTS[2]: "Trailing previous candle low/high",
+                    FP_SL_OPTS[3]: "Custom points", FP_SL_OPTS[4]: "Trailing SL (points)", FP_SL_OPTS[5]: "ATR based SL",
+                    FP_SL_OPTS[6]: "Trailing previous swing low/high"}[slm]
+    c["tg_mode"] = {FP_TG_OPTS[0]: "Risk reward", FP_TG_OPTS[1]: "Custom points", FP_TG_OPTS[2]: "Structure target (next pivot level)",
+                    FP_TG_OPTS[3]: "Trailing target (display only)", FP_TG_OPTS[4]: "ATR based target", FP_TG_OPTS[5]: "No target"}[tgm]
+    c["tg_rr"] = float(ui["rr"])
+    c["sl_atr_mult"], c["tg_atr_mult"] = float(ui["sl_atr"]), float(ui["tg_atr"])
+    return c
+
+
+def fp_live_panel():
+    """Read-only status of the shared live engine when it runs the footprint strategy (the Live tab's fragment does the ticking)."""
+    st.session_state["_grp"] = "Footprint"
+    L = live_state()
+    cfg = L["cfg"]
+    mine = bool(cfg and cfg["strategy"] == FP_NAME)
+    pos, ltp = L["pos"], L["ltp"]
+    if L["running"] and not mine:
+        st.warning(f"The live engine is running **{cfg['strategy']}** on {cfg['sym']} - stop it in the Live tab before starting the footprint strategy (one live session at a time).")
+        return
+    if L["running"] and pos:
+        st.success(f"🟢 **POSITION ACTIVE - {reco(pos['side'], cfg['segment'])}** · entered {fmt_ts(pos['t_entry'])} IST")
+    elif L["running"]:
+        st.info("🔵 **Running - no open position, waiting for a footprint signal**")
+    else:
+        st.warning("⏹ **Stopped** - press Start to trade the footprint strategy live")
+    if L["err"]:
+        st.error(L["err"])
+    if ltp is None or not mine:
+        st.caption("No live data yet.")
+        return
+    c = st.columns(5)
+    c[0].metric("LTP", _nz(ltp))
+    if pos:
+        g, pts = pos_pnl(pos, ltp)
+        c[1].metric("Entry", _nz(pos["entry"]))
+        c[2].metric("Stop-loss", "-" if pos["sl"] is None else _nz(pos["sl"]))
+        c[3].metric("Target", "-" if pos["tgt"] is None else _nz(pos["tgt"]))
+        c[4].markdown(pnl_md("Live PnL", float(g)) + f"  \n{pts:+,.2f} pts")
+    v = L.get("view")
+    if v is not None and len(v["df"]) > 30:
+        try:
+            Pf = cfg["sp"][FP_NAME]
+            d_ = v["df"]
+            Xl = Ctx(d_, cfg["tf"], cfg["swing_k"])
+            fpl = fp_prepare(Xl, Pf)
+            st.markdown(f"**Footprint status:** {fpl['status']}")
+            plot(fp_figure(d_, Xl, Pf, fpl, cfg["tf"], show_bars=120, cells_n=0, prof_days=2, title=f"{cfg['sym']} ({cfg['tf']}) live footprint", height=820), "fp_live_chart")
+        except Exception as e:  # noqa
+            st.caption(f"live chart unavailable ({type(e).__name__}: {e})")
+    tr = [t for t in L["trades"] if t.get("Strategy") == FP_NAME]
+    if tr:
+        t_ = pd.DataFrame(tr)
+        st.dataframe(style_pnl(t_[[c_ for c_ in ["Entry Time (IST)", "Exit Time (IST)", "Recommendation", "Entry Price", "Exit Price", "Points", "Net PnL", "Exit Reason"] if c_ in t_.columns]].iloc[::-1],
+                               ["Points", "Net PnL"]), hide_index=True, **STRETCH)
+    if L["log"]:
+        with st.expander("Log"):
+            st.code("\n".join(L["log"][-15:]))
+
+
+def tab_footprint(cfg):
+    st.subheader("🦶 Footprint strategy - delta flip at a low-volume node")
+    st.caption("Looks for price coming **near an LVN** (low-volume node of the previous-day profile, 09:15 → 09:15), then a **delta flip** candle (by N× average or an absolute "
+               "value); the flip candle's high / low is marked and the trade is taken when price crosses it, with the SL below / above that candle (or the one before). "
+               "⚠ Yahoo / Dhan history has **no tick or bid-ask data**, so buyers / sellers per price are **estimated from each candle's OHLCV** (up-legs = buying, "
+               "down-legs = selling). It is a good proxy for studying the idea, not a true footprint; indices have no volume on Yahoo, so a range-based proxy is used there "
+               "(prefer the N× mode, or a futures / stock ticker with real volume).")
+    sym, _lab = ticker_single("fp")
+    a = st.columns(5)
+    tf = w_sel("Timeframe", "fp_tf", ["1m", "3m", "5m", "15m", "1h"], "5m", box=a[0])
+    per = w_sel("Period", "fp_per", TF_PERIODS[tf], TF_DEFAULT_PERIOD[tf], box=a[1])
+    show_bars = w_num("Candles to plot", "fp_bars", 150, box=a[2], min_value=30, step=10)
+    cells_n = w_num("Show bid × ask numbers on the last N candles (0 = off)", "fp_cells", 0, box=a[3], min_value=0, step=5)
+    prof_days = w_num("Volume-profile days drawn", "fp_pd", 3, box=a[4], min_value=1, max_value=20)
+    reset_cd = st.checkbox("Reset cumulative delta every day", value=True, key="fp_resetcd")
+    sch = {k[0]: k for k in FP_SCHEMA}
+    pick = lambda keys: [sch[k] for k in keys]
+    with st.expander("Delta flip, volume profile and LVN / HVN", expanded=True):
+        g = st.columns(3)
+        P = render_params("fptab", pick(["flip_mode", "nx", "dabs", "avg_len"]), box=g[0])
+        P.update(render_params("fptab", pick(["measure", "bins", "sess", "tol", "wait"]), box=g[1]))
+        P.update(render_params("fptab", pick(["hvn_pct", "lvn_pct"]), box=g[2]))
+    with st.expander("Footprint / imbalance settings"):
+        g = st.columns(5)
+        P.update(render_params("fptab", pick(["imb", "minfrac", "stack", "need_stack", "step"]), box=g[0]))
+    with st.expander("Entry, stop-loss and targets (all configurable)", expanded=True):
+        g = st.columns(4)
+        P.update(render_params("fptab", pick(["trig", "dirrule"]), box=g[0]))
+        P.update(render_params("fptab", pick(["valid", "buf"]), box=g[1]))
+        P.update(render_params("fptab", pick(["slbase", "slbuf"]), box=g[2]))
+        ui = {}
+        h = st.columns(4)
+        ui["sl"] = w_sel("Stop-loss type", "fp_slm", FP_SL_OPTS, FP_SL_OPTS[0], box=h[0])
+        ui["tg"] = w_sel("Target type", "fp_tgm", FP_TG_OPTS, FP_TG_OPTS[0], box=h[1])
+        ui["rr"] = w_num("Reward : risk (1:2 → 2)", "fp_rr", 2.0, box=h[2], min_value=0.1, step=0.5)
+        ui["sl_pts"] = w_num("SL / trail points", "fp_slp", 20.0, box=h[3], min_value=0.05, step=1.0)
+        h2 = st.columns(4)
+        ui["tg_pts"] = w_num("Target points", "fp_tgp", 40.0, box=h2[0], min_value=0.05, step=1.0)
+        ui["sl_atr"] = w_num("ATR SL multiple", "fp_sla", 1.5, box=h2[1], min_value=0.1, step=0.25)
+        ui["tg_atr"] = w_num("ATR target multiple", "fp_tga", 3.0, box=h2[2], min_value=0.1, step=0.25)
+        h2[3].caption("Quantity, segment, costs and Dhan orders come from the sidebar.")
+    P.update(dict(auto=True, rr_on=True, rr=float(ui["rr"])))
+    cfg2 = fp_cfg(cfg, sym, tf, per, P, ui)
+    df, _ex, start, msg = load_for(cfg, sym, tf, per)
+    if df is None:
+        st.error(f"{sym}: {msg}")
+        return
+    X = Ctx(df, tf, cfg["swing_k"])
+    fp = fp_prepare(X, cfg2["sp"][FP_NAME])
+    if fp["proxy"]:
+        st.warning("No volume in this data (typical for indices on Yahoo) - using candle range as a volume proxy. Absolute delta values are not meaningful; use the N× mode.")
+    if TF_MIN.get(tf, 1) >= 1440:
+        st.info("The previous-day volume profile needs an intraday timeframe.")
+    ev = fp["events"]
+    c = st.columns(5)
+    c[0].metric("Candles", f"{X.n:,}")
+    c[1].metric("Setups found", len(ev))
+    c[2].metric("Delta flips", int(fp["flip"].sum()))
+    c[3].metric("Stacked imbalances", int(fp["imb"]["nbuy"].sum() + fp["imb"]["nsell"].sum()))
+    c[4].metric("Footprint step", f"{fp['step']:g}")
+    st.markdown(f"**Now:** {fp['status']}")
+    bt = st.session_state.get("fp_bt")
+    tr_show = bt["tr"] if bt and bt.get("key") == (sym, tf, per) and len(bt["tr"]) else None
+    plot(fp_figure(df, X, cfg2["sp"][FP_NAME], fp, tf, show_bars=int(show_bars), cells_n=int(cells_n), prof_days=int(prof_days), reset_cd=reset_cd, trades=tr_show,
+                   title=f"{sym} ({tf}) - footprint, delta and volume profile"), "fp_chart", ns="fp_", sym=sym, df=df, tf=tf, k=cfg["swing_k"])
+    if ev:
+        rows = []
+        for e in ev:
+            rows.append({"LVN touched (IST)": fmt_ts(X.t[e["near"]]), "LVN price": round(e["lvn"], 2), "Flip candle (IST)": fmt_ts(X.t[e["flip"]]), "Flip delta": round(e["flip_delta"]),
+                         "Flip high": round(e["hi"], 2), "Flip low": round(e["lo"], 2), "Entry candle (IST)": fmt_ts(X.t[e["entry"]]), "Side": "LONG" if e["side"] == 1 else "SHORT",
+                         "Entry": round(e["px"], 2), "SL": None if not np.isfinite(e["sl"]) else round(e["sl"], 2)})
+        with st.expander(f"Setups found ({len(rows)})"):
+            t_ = pd.DataFrame(rows).iloc[::-1]
+            st.dataframe(t_, hide_index=True, **STRETCH)
+            downloads(t_, "footprint_setups", "fp_dl")
+    st.markdown("#### 🧪 Backtest this footprint strategy")
+    if st.button("▶ Run footprint backtest", type="primary", key="fp_bt_run"):
+        with st.spinner("Back-testing…"):
+            r = run_backtest(cfg2)
+        r["key"] = (sym, tf, per)
+        st.session_state["fp_bt"] = r
+        st.rerun()
+    if bt and bt.get("key") == (sym, tf, per) and "error" not in bt:
+        m = bt["m"]
+        st.dataframe(pd.DataFrame([cfg_summary(bt["cfg"])]), hide_index=True, **STRETCH)
+        if m["Total trades"]:
+            st.markdown(f"**Probability of profit (historical win rate of this setup): {m['Accuracy %']:.1f}%** · {m['Winning trades']} winners of {m['Total trades']} trades")
+        show_metrics(m)
+        if len(bt["tr"]):
+            cols = ["Entry Time (IST)", "Exit Time (IST)", "Recommendation", "Entry Price", "SL Price", "Target Price", "Exit Price", "Points", "Net PnL", "Exit Reason"]
+            t_ = bt["tr"][[c_ for c_ in cols if c_ in bt["tr"].columns]]
+            st.dataframe(style_pnl(t_, ["Points", "Net PnL"]), hide_index=True, **STRETCH)
+            downloads(bt["tr"], "footprint_backtest_trades", "fp_bt_dl")
+        else:
+            st.info("No trades - widen the period, lower the delta threshold or raise the LVN distance.")
+    elif bt and "error" in bt:
+        st.error(bt["error"])
+    st.markdown("#### 📡 Live trading with the footprint strategy")
+    st.caption("Uses the platform's shared live engine (one live session at a time): trades, SL / target handling, Dhan orders and alerts work exactly as in the Live tab, "
+               "and the trades also appear in Trade history.")
+    L = live_state()
+    b1, b2, b3 = st.columns(3)
+    b1.button("▶ Start", type="primary", on_click=cb_start, args=(cfg2,), disabled=L["running"], key="fp_lv_start")
+    b2.button("⏹ Stop (square off & stop)", on_click=cb_stop, disabled=not L["running"], key="fp_lv_stop")
+    b3.button("✖ Manual square-off", on_click=cb_square, disabled=not (L["running"] and live_positions(L)), key="fp_lv_sq")
+    st.fragment(run_every=LIVE_REFRESH_SEC if L["running"] else None)(fp_live_panel)()
+
+
+
+# ----------------------------------------------------------------------------
+# OI & IV option-chain tab: open interest, change in OI %, IV and change in IV by strike (start / stop polling)
+# ----------------------------------------------------------------------------
+def oc_state():
+    return st.session_state.setdefault("oc", {"running": False, "hist": [], "cur": None, "spot": None, "ts": None, "msg": "", "sym": None, "expiry": None, "n": 0})
+
+
+def cb_oc_start():
+    o = oc_state()
+    o.update(running=True, hist=[], cur=None, msg="started", n=0)
+
+
+def cb_oc_stop():
+    oc_state()["running"] = False
+
+
+def oc_demo(spot, step, n):
+    """Synthetic option chain that drifts a little at every poll (DEMO mode, no broker needed)."""
+    rng = np.random.default_rng(7)
+    atm = round(spot / step) * step
+    rows = []
+    for j in range(-25, 26):
+        k = atm + j * step
+        for side in ("CE", "PE"):
+            base = 900000 * np.exp(-abs(j) / 9) * (1.3 if (side == "CE" and j > 0) or (side == "PE" and j < 0) else 0.7) * (0.8 + 0.4 * rng.random())
+            drift = np.random.default_rng(1000 * (j + 30) + (side == "PE") + 7919 * n).normal(0, 0.012) * n ** 0.5
+            oi = max(base * (1 + drift), 1000.0)
+            prev = base * (0.9 + 0.2 * rng.random())
+            iv = 11 + 0.18 * abs(j) + (0.6 if side == "PE" else 0) + np.random.default_rng(55 * (j + 30) + n).normal(0, 0.12) * n ** 0.5
+            dist = (k - spot) * (1 if side == "CE" else -1)
+            rows.append({"strike": float(k), "side": side, "ltp": max(spot * 0.004 * np.exp(-max(dist, 0) / (step * 6)) + max(-dist, 0), 0.5), "oi": float(oi), "prev_oi": float(prev),
+                         "vol": float(oi * 0.2), "iv": float(iv), "gamma": 0.0, "delta": 0.0, "secid": ""})
+    return float(spot), pd.DataFrame(rows)
+
+
+def oc_baseline(o, mode, mins):
+    """Frame to compare the current chain with (or None)."""
+    h = o["hist"]
+    if mode.startswith("Previous snapshot"):
+        return h[-2][1] if len(h) >= 2 else None
+    if mode.startswith("Since start"):
+        return h[0][1] if len(h) >= 2 else None
+    if mode.startswith("N minutes"):
+        if len(h) < 2:
+            return None
+        now = h[-1][0]
+        best = None
+        for t, d in h[:-1]:
+            if (now - t).total_seconds() >= mins * 60:
+                best = d
+        return best if best is not None else h[0][1]
+    return None
+
+
+def oc_table(cur, base, mode):
+    """Wide frame per strike: oi, oi_chg, oi_pct, iv, iv_chg for CE and PE."""
+    out = []
+    for side in ("CE", "PE"):
+        d = cur[cur["side"] == side].set_index("strike").sort_index()
+        if mode.startswith("Previous day"):
+            b_oi = d["prev_oi"]
+            b_iv = pd.Series(np.nan, index=d.index)
+        elif base is not None:
+            b = base[base["side"] == side].set_index("strike")
+            b_oi, b_iv = d.index.map(b["oi"]).to_series(index=d.index), d.index.map(b["iv"]).to_series(index=d.index)
+        else:
+            b_oi = pd.Series(np.nan, index=d.index)
+            b_iv = pd.Series(np.nan, index=d.index)
+        t = pd.DataFrame({f"{side}_oi": d["oi"], f"{side}_chg": d["oi"] - b_oi, f"{side}_pct": np.where(b_oi > 0, (d["oi"] / b_oi - 1) * 100, np.nan),
+                          f"{side}_iv": d["iv"], f"{side}_ivchg": d["iv"] - b_iv, f"{side}_ltp": d["ltp"]})
+        out.append(t)
+    return out[0].join(out[1], how="outer").reset_index()
+
+
+def oc_figure(w, spot, atm, title):
+    from plotly.subplots import make_subplots
+    ks = w["strike"].to_numpy(float)
+    stp = float(np.median(np.diff(ks))) if len(ks) > 1 else 1.0
+    bw = stp * 0.34
+    fig = make_subplots(rows=1, cols=4, shared_yaxes=True, horizontal_spacing=0.012, column_widths=[0.26, 0.26, 0.24, 0.24],
+                        subplot_titles=("Open interest  (◀ PUT · CALL ▶)", "Change in OI %  (green ↑ · red ↓)", "Implied volatility %", "Change in IV  (green ↑ · red ↓)"))
+    GREEN, RED, UP, DN = "#26d07c", "#ff5470", "#00e676", "#ff1744"
+
+    def bars(col, x, color, text, row_col, name, show=False):
+        fig.add_trace(go.Bar(y=ks, x=x, orientation="h", width=bw, marker=dict(color=color, line=dict(width=0)), text=text, textposition="outside", cliponaxis=False,
+                             textfont=dict(size=13, color="#e8eef8"), name=name, showlegend=show, hovertemplate="%{y:,.0f}  " + name + ": %{text}<extra></extra>"), row=1, col=col)
+    # 1: OI
+    bars(1, -w["PE_oi"].fillna(0), GREEN, [fp_k(v) if np.isfinite(v) else "" for v in w["PE_oi"]], 1, "Put OI", True)
+    bars(1, w["CE_oi"].fillna(0), RED, [fp_k(v) if np.isfinite(v) else "" for v in w["CE_oi"]], 1, "Call OI", True)
+
+    def chg_col(col, pe, ce, pe_t, ce_t):
+        for ser, sign, txt in ((pe, -1, pe_t), (ce, 1, ce_t)):
+            v = ser.fillna(0).to_numpy(float)
+            bars(col, sign * np.abs(v), [UP if x > 0 else DN if x < 0 else "#8b95a7" for x in v], txt, col, "PE" if sign < 0 else "CE")
+    sgn = lambda v, f: ("" if not np.isfinite(v) else f(v))
+    chg_col(2, w["PE_pct"], w["CE_pct"],
+            [sgn(p, lambda v: f"{v:+.1f}%") + sgn(c_, lambda v: f" ({fp_k(v)})") for p, c_ in zip(w["PE_pct"], w["PE_chg"])],
+            [sgn(p, lambda v: f"{v:+.1f}%") + sgn(c_, lambda v: f" ({fp_k(v)})") for p, c_ in zip(w["CE_pct"], w["CE_chg"])])
+    bars(3, -w["PE_iv"].fillna(0), GREEN, [sgn(v, lambda x: f"{x:.1f}") for v in w["PE_iv"]], 3, "Put IV")
+    bars(3, w["CE_iv"].fillna(0), RED, [sgn(v, lambda x: f"{x:.1f}") for v in w["CE_iv"]], 3, "Call IV")
+    chg_col(4, w["PE_ivchg"], w["CE_ivchg"], [sgn(v, lambda x: f"{x:+.2f}") for v in w["PE_ivchg"]], [sgn(v, lambda x: f"{x:+.2f}") for v in w["CE_ivchg"]])
+    for c_ in range(1, 5):
+        fig.add_hline(y=atm, line=dict(color="#ffd54f", width=1.4, dash="dot"), row=1, col=c_)
+        fig.add_vline(x=0, line=dict(color="#5b6578", width=1), row=1, col=c_)
+    fig.add_annotation(xref="paper", yref="y", x=1.0, y=atm, text=f"  ATM {atm:,.0f}", showarrow=False, xanchor="left", font=dict(size=14, color="#ffd54f"))
+    n = len(ks)
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#0b0f17", plot_bgcolor="#0b0f17", height=max(560, 30 * n + 140), bargap=0.15, barmode="overlay",
+                      title=dict(text=title, font=dict(size=19, family="Inter, Segoe UI, Roboto, sans-serif")), margin=dict(l=10, r=150, t=90, b=10),
+                      font=dict(size=14, family="Inter, Segoe UI, Roboto, sans-serif"), legend=dict(orientation="h", y=1.07, x=0, font=dict(size=13)))
+    fig.update_yaxes(tickmode="array", tickvals=ks, ticktext=[f"{k:,.0f}" for k in ks], tickfont=dict(size=14, color="#cfd8e3"), gridcolor="rgba(255,255,255,0.04)")
+    fig.update_xaxes(showticklabels=False, gridcolor="rgba(255,255,255,0.03)", zeroline=False)
+    for c_, cols_, pad in ((1, ("PE_oi", "CE_oi"), 1.75), (2, ("PE_pct", "CE_pct"), 2.2), (3, ("PE_iv", "CE_iv"), 1.75), (4, ("PE_ivchg", "CE_ivchg"), 2.2)):
+        m_ = float(np.nanmax(np.abs(w[list(cols_)].to_numpy(float)))) if np.isfinite(w[list(cols_)].to_numpy(float)).any() else 1.0
+        m_ = m_ if m_ > 0 else 1.0
+        fig.update_xaxes(range=[-m_ * pad, m_ * pad], row=1, col=c_)
+    fig.update_annotations(font=dict(size=14, color="#cfd8e3"))
+    return fig
+
+
+def oc_panel():
+    o = oc_state()
+    st.session_state["_grp"] = "OI & IV chain"
+    P = o.get("P") or {}
+    if o["running"] and P:
+        try:
+            now = pd.Timestamp.now(tz=IST)
+            if P["demo"]:
+                o["n"] += 1
+                spot, cur = oc_demo(P["demo_spot"], P["demo_step"], o["n"])
+                err = None
+            else:
+                spot, cur, err = zh_chain(P["creds"], P["sid"], P["seg"], P["expiry"])
+            if err:
+                o["msg"] = err
+            else:
+                o.update(cur=cur, spot=spot, ts=now, msg="")
+                o["hist"].append((now, cur))
+                cut = now - pd.Timedelta(minutes=max(P["mins"], 1) * 2 + 5)
+                o["hist"] = [(t, d) for t, d in o["hist"] if t >= cut or t == o["hist"][0][0]][-600:]
+        except Exception as e:  # noqa
+            o["msg"] = f"{type(e).__name__}: {e}"
+    if o["msg"] and o["msg"] != "started":
+        st.error(o["msg"] + (" (will retry)" if o["running"] else ""))
+    if o["cur"] is None:
+        st.info("Press **Start** to read the option chain." if not o["running"] else "Waiting for the first snapshot…")
+        return
+    cur, spot = o["cur"], float(o["spot"] or 0)
+    base = oc_baseline(o, P["mode"], P["mins"])
+    t_ = oc_table(cur, base, P["mode"])
+    ks = np.sort(t_["strike"].unique())
+    atm = float(ks[np.argmin(np.abs(ks - spot))])
+    ia = int(np.where(ks == atm)[0][0])
+    band = ks[max(0, ia - P["band"]): ia + P["band"] + 1]
+    w = t_[t_["strike"].isin(band)].sort_values("strike").reset_index(drop=True)
+    ce_oi, pe_oi = float(t_["CE_oi"].sum()), float(t_["PE_oi"].sum())
+    mx_ce, mx_pe = t_.loc[t_["CE_oi"].idxmax(), "strike"], t_.loc[t_["PE_oi"].idxmax(), "strike"]
+    pain = {k: float((t_["CE_oi"] * np.maximum(k - t_["strike"], 0)).sum() + (t_["PE_oi"] * np.maximum(t_["strike"] - k, 0)).sum()) for k in ks}
+    mp = min(pain, key=pain.get)
+    atm_row = t_[t_["strike"] == atm].iloc[0]
+    c = st.columns(6)
+    c[0].metric("Spot", f"{spot:,.2f}")
+    c[1].metric("ATM strike", f"{atm:,.0f}")
+    c[2].metric("PCR (OI)", f"{pe_oi / ce_oi:.2f}" if ce_oi else "-", help="Total put OI ÷ total call OI")
+    c[3].metric("Resistance (max call OI)", f"{mx_ce:,.0f}")
+    c[4].metric("Support (max put OI)", f"{mx_pe:,.0f}")
+    c[5].metric("Max pain", f"{mp:,.0f}")
+    d = st.columns(4)
+    tc, tp = float(np.nansum(t_["CE_chg"])), float(np.nansum(t_["PE_chg"]))
+    d[0].metric("Net call OI change", fp_k(tc) if np.isfinite(tc) else "-", delta=f"{tc:+,.0f}" if tc else None, delta_color="inverse")
+    d[1].metric("Net put OI change", fp_k(tp) if np.isfinite(tp) else "-", delta=f"{tp:+,.0f}" if tp else None)
+    d[2].metric("ATM call IV", f"{atm_row['CE_iv']:.2f}", delta=None if not np.isfinite(atm_row["CE_ivchg"]) else f"{atm_row['CE_ivchg']:+.2f}", delta_color="off")
+    d[3].metric("ATM put IV", f"{atm_row['PE_iv']:.2f}", delta=None if not np.isfinite(atm_row["PE_ivchg"]) else f"{atm_row['PE_ivchg']:+.2f}", delta_color="off")
+    if base is None and not P["mode"].startswith("Previous day"):
+        st.caption("⏳ Changes appear after the second snapshot (a baseline is needed) - keep it running.")
+    st.caption(f"Last update {o['ts'].strftime('%H:%M:%S')} IST · {len(o['hist'])} snapshots · changes vs **{P['mode']}**" + (" · ⚠ DEMO DATA (synthetic)" if P["demo"] else "")
+               + ("  ·  IV change needs a snapshot baseline (not available vs previous day)." if P["mode"].startswith("Previous day") else ""))
+    ttl = f"{P['name']} · spot {spot:,.2f} · expiry {P['expiry']} · OI & IV by strike" + (" (DEMO)" if P["demo"] else "")
+    plot(oc_figure(w, spot, atm, ttl), "oc_fig", export=False)
+    show = w[["CE_ltp", "CE_iv", "CE_ivchg", "CE_pct", "CE_chg", "CE_oi", "strike", "PE_oi", "PE_chg", "PE_pct", "PE_ivchg", "PE_iv", "PE_ltp"]].copy()
+    show.columns = ["CE LTP", "CE IV", "CE ΔIV", "CE ΔOI %", "CE ΔOI", "CE OI", "Strike", "PE OI", "PE ΔOI", "PE ΔOI %", "PE ΔIV", "PE IV", "PE LTP"]
+
+    def col_(v):
+        return "color:#00e676;font-weight:600" if v > 0 else "color:#ff5470;font-weight:600" if v < 0 else ""
+    chg = [c_ for c_ in show.columns if "Δ" in c_]
+    try:
+        sty = show.style.map(col_, subset=chg).format({c_: "{:,.0f}" for c_ in ["CE OI", "PE OI", "CE ΔOI", "PE ΔOI", "Strike"]} |
+                                                      {c_: "{:+.2f}" for c_ in ["CE ΔOI %", "PE ΔOI %", "CE ΔIV", "PE ΔIV"]} | {c_: "{:.2f}" for c_ in ["CE IV", "PE IV", "CE LTP", "PE LTP"]}, na_rep="-")
+        st.dataframe(sty, hide_index=True, **STRETCH)
+    except Exception:  # noqa
+        st.dataframe(show, hide_index=True, **STRETCH)
+
+
+def tab_oichain(cfg):
+    st.subheader("📊 OI & IV chain - open interest, change in OI and IV by strike")
+    st.caption("Thin horizontal bars per strike: **green = increase, red = decrease** for the change panels (put side on the left, call side on the right); the OI panel shows "
+               "put OI (green, left) and call OI (red, right). Reads the live option chain from **Dhan** (≈ 1 request / 3 s) - press Start to poll, Stop to pause.")
+    o = oc_state()
+    sym, _lab = ticker_single("oc")
+    res = dhan_resolve_underlying(sym) if not is_pair(sym) else None
+    creds = cfg["creds"]
+    a = st.columns(5)
+    demo = a[0].checkbox("Demo data (no broker needed)", value=False, key="oc_demo", help="Synthetic chain that drifts at every poll - to preview the screen.")
+    ready = bool(creds.get("client_id") and creds.get("token"))
+    if not demo and not res:
+        st.warning(f"{sym}: Dhan option chains are available for NIFTY / BANKNIFTY / SENSEX / FINNIFTY and NSE F&O stocks only (or tick Demo data).")
+        return
+    if not demo and not ready:
+        st.warning("Enter your Dhan client id / token in the sidebar (tick 'Use Dhan data'), or tick Demo data.")
+    sid, seg = (res[0], res[1]) if res else (0, "")
+    exps = st.session_state.setdefault("oc_exps", {})
+    if not demo and ready and res and sym not in exps:
+        exps[sym], _e = zh_expiries(creds, sid, seg)
+    elist = [str(e) for e in (exps.get(sym) or [])] or [str(expiry_on_or_after(pd.Timestamp.now(tz=IST).date(), sym, "Weekly"))]
+    expiry = w_sel("Expiry", f"oc_exp_{slug(sym)}", elist, elist[0], box=a[1])
+    poll = w_num("Refresh every (s)", "oc_poll", 5, box=a[2], min_value=3)
+    band = w_num("Strikes each side of ATM", "oc_band", 12, box=a[3], min_value=3, max_value=40)
+    mode = a[4].selectbox("Change measured vs", ["Previous day close (OI only)", "Previous snapshot", "Since start", "N minutes ago"], key="oc_mode")
+    mins = w_num("N minutes", "oc_mins", 5, min_value=1) if mode.startswith("N minutes") else 5
+    if demo:
+        dd = st.columns(2)
+        dsp = w_num("Demo spot", "oc_dspot", 24000.0, box=dd[0], min_value=10.0, step=50.0)
+        dst = w_num("Demo strike step", "oc_dstep", 50.0, box=dd[1], min_value=0.5, step=5.0)
+    else:
+        dsp, dst = 0.0, 0.0
+    o["P"] = dict(demo=demo, demo_spot=float(dsp), demo_step=float(dst), creds=creds, sid=sid, seg=seg, expiry=expiry, mode=mode, mins=int(mins), band=int(band),
+                  name=_lab if not demo else "Demo chain")
+    b = st.columns(3)
+    b[0].button("▶ Start", type="primary", on_click=cb_oc_start, disabled=o["running"] or (not demo and not ready), key="oc_start")
+    b[1].button("⏹ Stop", on_click=cb_oc_stop, disabled=not o["running"], key="oc_stop")
+    b[2].caption("🟢 running" if o["running"] else "⏹ stopped")
+    st.fragment(run_every=int(poll) if o["running"] else None)(oc_panel)()
+
+
+
 def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
@@ -10011,9 +10874,10 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
-                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups"])
+                                                            "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups",
+                                                            "🦶 Footprint", "📊 OI & IV chain"])
     with t1:
         tabrun("Backtesting", tab_backtest, cfg)
     with t2:
@@ -10042,6 +10906,10 @@ def main():
         tabrun("Chart patterns", tab_patterns, cfg)
     with t14:
         tabrun("Similar setups", tab_similar, cfg)
+    with t15:
+        tabrun("Footprint", tab_footprint, cfg)
+    with t16:
+        tabrun("OI & IV chain", tab_oichain, cfg)
     alert_flush()
 
 
