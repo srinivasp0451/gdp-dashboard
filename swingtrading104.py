@@ -2750,10 +2750,56 @@ def apply_adds(p, adds):
         p["qty"] += int(q)
 
 
+def dur_cfg(cfg):
+    """(on, min_seconds, max_seconds) of the trade-duration rule; max is never below min."""
+    d = (cfg or {}).get("dur") or {}
+    if not d.get("on"):
+        return False, 0.0, float("inf")
+    lo = max(float(d.get("min", 0)), 0.0)
+    return True, lo, max(float(d.get("max", 300)), lo)
+
+
+def session_rule(cfg, tf, sym=None):
+    """True when positions must be squared off at the session close (Indian cash / F&O hours, intraday candles) -
+    i.e. unless 'Continue yesterday's trade' is ticked."""
+    sym = sym or (cfg or {}).get("sym") or ""
+    return (not (cfg or {}).get("carry")) and not (cfg or {}).get("prem_native") and TF_MIN.get(tf, 1440) < 1440 and is_indian(sym)
+
+
+def mkt_seconds(t0, t1, sym=None):
+    """In-market seconds between two timestamps: for Indian symbols the hours outside 09:15-15:30 and weekends are not counted
+    (a trade carried overnight keeps the clock where it stopped); for other symbols it is the plain difference."""
+    a, b = pd.Timestamp(t0), pd.Timestamp(t1)
+    a = a.tz_localize(IST) if a.tzinfo is None else a.tz_convert(IST)
+    b = b.tz_localize(IST) if b.tzinfo is None else b.tz_convert(IST)
+    if b <= a:
+        return 0.0
+    if not (sym and is_indian(sym)):
+        return float((b - a).total_seconds())
+    tot, d = 0.0, a.normalize()
+    while d <= b:
+        if d.weekday() < 5:
+            lo, hi = d + pd.Timedelta(hours=9, minutes=15), d + pd.Timedelta(hours=15, minutes=30)
+            tot += max((min(hi, b) - max(lo, a)).total_seconds(), 0.0)
+        d += pd.Timedelta(days=1)
+    return tot
+
+
 def simulate(X, sig, start, cfg, px=None, kxs=None):
-    """Bar-level backtest.  Signal on candle N -> entry at N+1 open; SL checked before target (conservative)."""
+    """Bar-level backtest.  Signal on candle N -> entry at N+1 open; SL checked before target (conservative).
+    Optional duration rule (cfg["dur"]): no exit before `min` in-market seconds, forced exit once `max` seconds have elapsed.
+    Optional session rule: unless cfg["carry"], open positions are squared off at the last candle of the Indian trading day."""
     n, o, h, l, c, T = X.n, X.o, X.h, X.l, X.c, X.t
     trades = []
+    don, dmin, dmax = dur_cfg(cfg)
+    sec = TF_MIN.get(X.tf, 1) * 60.0
+    dl = None
+    if session_rule(cfg, X.tf):
+        try:
+            dd = pd.DatetimeIndex(T).tz_convert(IST).normalize().asi8
+            dl = np.r_[dd[1:] != dd[:-1], True]
+        except Exception:
+            dl = None
     j = start
     while j < n:
         s = sig[j]
@@ -2770,24 +2816,35 @@ def simulate(X, sig, start, cfg, px=None, kxs=None):
         if pos is None:                      # SL could not be computed and the points fallback is off
             j += 1
             continue
-        pending, res, k = None, None, chk
+        pending, res, k, via_open = None, None, chk, False
         while k < n:
             if pending:
-                res = (o[k], pending, k)
+                res, via_open = (o[k], pending, k), True
                 break
-            r = check_exit(pos, h[k], l[k], o[k])
+            held = (k - eb + 1) * sec           # in-market seconds at the end of this candle
+            hold = don and held <= dmin         # inside the minimum holding time: no exit yet
+            r = None if hold else check_exit(pos, h[k], l[k], o[k])
             if r:
                 res = (r[0], r[1], k)
                 break
             apply_adds(pos, scale_adds(pos, cfg, h[k], l[k], o[k]))
             price_trails(pos, h[k], l[k], cfg)
             bar_trails(pos, X, k, cfg)
-            pending = signal_exit(pos, X, k, cfg, sig)
+            if don and held >= dmax:
+                res = (c[k], "Max duration exit", k)
+                break
+            if dl is not None and dl[k]:
+                res = (c[k], "Session close square-off", k)
+                break
+            if not hold:
+                pending = signal_exit(pos, X, k, cfg, sig)
             k += 1
         if res is None:
             res = (c[n - 1], pending or "End of data", n - 1)
         xp, why, kx = res
-        trades.append(make_record(cfg, pos, xp, T[kx], why, eb_time=T[eb]))
+        nb = (kx - eb) if via_open else (kx - eb + 1)       # exits at a candle open have not used that candle
+        trades.append(make_record(cfg, pos, xp, T[kx], why, eb_time=T[eb], dur=max(nb, 1) * sec,
+                                  ext=None if via_open else (float(h[kx]), float(l[kx]))))
         if kxs is not None:
             kxs.append(int(kx))
         j = kx - 1 if why.startswith(("Strategy exit", "Reverse EMA")) and kx > chk else kx
@@ -2959,7 +3016,7 @@ def straddle_backtest(X, cfg, start):
     return out
 
 
-def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None):
+def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None, dur=None, ext=None):
     s = pos["side"]
     legs = pos_legs(pos)
     qty = sum(q for _, q in legs)
@@ -2968,6 +3025,7 @@ def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None):
     pts = gross / qty
     ch = charges(cfg, s, avg, exit_px, qty)
     so = pos["sig_ohlc"]
+    hi_, lo_ = (max(pos["hi"], ext[0]), min(pos["lo"], ext[1])) if ext else (pos["hi"], pos["lo"])   # ext = the exit candle's range
     return {"Entry Time (IST)": fmt_ts(eb_time or pos["t_entry"]), "Exit Time (IST)": fmt_ts(t_exit),
             "Side": "LONG" if s == 1 else "SHORT", "Recommendation": reco(s, cfg["segment"]),
             "Entry Price": round(avg, 4), "Exit Price": round(float(exit_px), 4),
@@ -2980,7 +3038,10 @@ def make_record(cfg, pos, exit_px, t_exit, why, eb_time=None):
             "Net Return %": round((gross - ch) / (avg * qty) * 100, 4) if avg and qty else 0.0, "Qty": qty,
             "Adds": "; ".join(f"{p_:.2f}×{q}" for p_, q in pos.get("adds", [])),
             "PnL": round(gross, 2), "Charges": round(ch, 2),
-            "Net PnL": round(gross - ch, 2), "Exit Reason": why}
+            "Net PnL": round(gross - ch, 2), "Exit Reason": why,
+            "Max Profit (pts)": round(max(s * ((hi_ if s == 1 else lo_) - pos["entry"]), 0.0) + 0.0, 4),
+            "Max Loss (pts)": round(max(s * (pos["entry"] - (lo_ if s == 1 else hi_)), 0.0) + 0.0, 4),
+            "Duration (s)": None if dur is None else round(float(dur), 1)}
 
 
 
@@ -3893,6 +3954,23 @@ def render_sidebar():
                 opt_delta = w_num("Assumed option delta", "sb_delta", 0.5, min_value=0.05, max_value=1.0)
             st.caption("Brokerage, STT, exchange txn, SEBI fee, stamp duty, 18% GST. Rates are constants in `RATES` - verify.")
 
+        st.subheader("Trade duration & overnight")
+        DUR = {"on": False, "min": 69, "max": 300}
+        DUR["on"] = w_chk("⏱ Limit how long a trade stays open (disabled by default)", "sb_dur", False)
+        if DUR["on"]:
+            c1, c2 = st.columns(2)
+            DUR["min"] = int(w_num("Min seconds", "sb_dur_min", 69, box=c1, min_value=0, max_value=100000, step=1))
+            DUR["max"] = int(w_num("Max seconds", "sb_dur_max", 300, box=c2, min_value=0, max_value=100000, step=1))
+            st.caption("**Min**: no stop-loss / target / signal exit before the trade has been open this long. **Max**: the trade is closed at the "
+                       "market once it has been open this long. Time is counted only while the market is open (an overnight break does not count). "
+                       "Back-tests work candle by candle, so the rule is applied at candle ends; live trading checks it every tick.")
+            if DUR["max"] < DUR["min"]:
+                st.warning("Max is below Min - Max will be treated as equal to Min.")
+        carry = w_chk("🌙 Continue yesterday's leftover trade next day (disabled by default)", "sb_carry", False)
+        st.caption("Off: Indian intraday trades are squared off at the 15:30 close. On: an open trade is kept overnight and resumes next morning from where it "
+                   "stopped (same SL / target / trailing state; a gap through the SL exits at the open). With Dhan orders use product MARGIN, "
+                   "otherwise the broker squares an INTRADAY position off itself.")
+
         st.subheader("Dhan")
         dhan_orders = w_chk("Place orders on Dhan (live trading)", "sb_dhan_orders", False)
         creds = {"client_id": "", "token": ""}
@@ -3972,6 +4050,7 @@ def render_sidebar():
         brk_delivery=float(brk_del), opt_prem=float(opt_prem), opt_delta=float(opt_delta),
         sl_money=float(sl_money), tg_money=float(tg_money),
         asl_n=float(asl_n), asl_kind=asl_kind, asl_pts=float(asl_pts), asl_step=float(asl_step), asl_step_sl=float(asl_step_sl),
+        dur=DUR, carry=bool(carry),
         tp_step=float(tp_step), tp_conv=bool(tp_conv), tp_n=float(tp_n), tp_l=float(tp_l), tp_k=float(tp_k),
         dhan_orders=dhan_orders, dhan=D, notif=N)
     if dhan_orders and segment == "Spot / no segment":
@@ -4103,7 +4182,8 @@ def cfg_summary(cfg):
     return {"Ticker": cfg["sym"], "Timeframe / Period": f"{cfg['tf']} / {cfg['period']}", "Source": cfg["source"],
             "Strategy": cfg["strategy"], "Segment": cfg["segment"], "Qty": cfg["qty"], "Stop-loss": sl, "Target": tg,
             "Filters": ", ".join(on) or "none", "Flip": cfg["flip"], "Costs": cfg["costs_on"], "Scale-in": cfg["scale"]["on"], "Profit activation": (f"+{cfg['act']['pts']:g} pts → {cfg['act']['sl_mode'].split(' (')[0]} / {cfg['act']['tg_mode'].split(' (')[0]}" if cfg["act"]["on"] else "off"),
-            "Dhan orders": cfg["dhan_orders"]}
+            "Duration": (f"{cfg['dur']['min']}-{max(cfg['dur']['max'], cfg['dur']['min'])} s" if (cfg.get("dur") or {}).get("on") else "off"),
+            "Carry overnight": bool(cfg.get("carry")), "Dhan orders": cfg["dhan_orders"]}
 
 
 def load_for(cfg, sym=None, tf=None, period=None):
@@ -4616,6 +4696,231 @@ def bt_diagnosis_ui(r):
         downloads(show, "sl_target_diagnosis_trades", "bd_dl")
 
 
+def fmt_dur(sec):
+    try:
+        sec = float(sec)
+    except Exception:
+        return "-"
+    if not np.isfinite(sec):
+        return "-"
+    if sec < 120:
+        return f"{sec:,.0f} s"
+    if sec < 7200:
+        return f"{sec / 60:,.1f} min"
+    return f"{sec / 3600:,.2f} h"
+
+
+def bt_trade_stats(r, budget=45.0):
+    """Per trade: highest / lowest profit reached, average profit / loss while open, time spent in profit / in loss and total time; overall
+    averages; then re-tests the SL / target / holding-time window on the same signals and recommends the best."""
+    import bisect
+    import time as _t
+    cfg = copy.deepcopy(r["cfg"])
+    df, start = r["full"]
+    X = Ctx(df, cfg["tf"], cfg["swing_k"])
+    n = X.n
+    sec = TF_MIN.get(cfg["tf"], 1) * 60.0
+    labs = [fmt_ts(t) for t in X.t]
+    tr = r["tr"].reset_index(drop=True)
+    rows = []
+    for j, t in tr.iterrows():
+        sg = 1 if str(t["Side"]).upper().startswith("L") else -1
+        e = float(t["Entry Price"])
+        i0 = min(bisect.bisect_left(labs, str(t["Entry Time (IST)"])), n - 1)
+        d_ = t.get("Duration (s)")
+        if d_ is not None and pd.notna(d_):
+            nb = max(int(round(float(d_) / sec)), 1)
+        else:
+            nb = max(min(max(bisect.bisect_left(labs, str(t["Exit Time (IST)"])), i0), n - 1) - i0 + 1, 1)
+        i1 = min(i0 + nb - 1, n - 1)
+        hh, ll, cc = X.h[i0:i1 + 1], X.l[i0:i1 + 1], X.c[i0:i1 + 1]
+        mfe = max(float((hh.max() - e) if sg == 1 else (e - ll.min())), 0.0)
+        mae = max(float((e - ll.min()) if sg == 1 else (hh.max() - e)), 0.0)
+        u = sg * (cc - e)
+        pb, lb = int((u > 0).sum()), int((u < 0).sum())
+        rows.append({"#": j + 1, "Entry": str(t["Entry Time (IST)"])[:16], "Side": "LONG" if sg == 1 else "SHORT", "Result (pts)": float(t["Points"]),
+                     "Net PnL": float(t["Net PnL"]), "Highest profit (pts)": mfe, "Lowest profit (pts)": -mae,
+                     "Avg profit while in profit (pts)": float(u[u > 0].mean()) if pb else 0.0,
+                     "Avg loss while in loss (pts)": float(u[u < 0].mean()) if lb else 0.0,
+                     "Profit duration (s)": pb * sec, "Loss duration (s)": lb * sec, "Duration (s)": nb * sec, "Exit reason": t["Exit Reason"]})
+    d = pd.DataFrame(rows)
+    out = {"trades": d, "sec": sec, "recs": [], "findings": [], "key": (len(tr), str(tr["Entry Time (IST)"].iloc[0]) if len(tr) else "",
+                                                                       round(float(tr["Net PnL"].sum()), 2) if len(tr) else 0.0)}
+    if d.empty:
+        return out
+    W, Lz = d["Result (pts)"] > 0, d["Result (pts)"] <= 0
+
+    def mean_(s_):
+        return float(s_.mean()) if len(s_) else float("nan")
+    out["avg"] = {"Average profit (pts / winning trade)": mean_(d.loc[W, "Result (pts)"]), "Average loss (pts / losing trade)": mean_(d.loc[Lz, "Result (pts)"]),
+                  "Average net profit (₹ / winner)": mean_(d.loc[W, "Net PnL"]), "Average net loss (₹ / loser)": mean_(d.loc[Lz, "Net PnL"]),
+                  "Average profit duration (winners)": mean_(d.loc[W, "Duration (s)"]), "Average loss duration (losers)": mean_(d.loc[Lz, "Duration (s)"]),
+                  "Avg time in profit / trade": mean_(d["Profit duration (s)"]), "Avg time in loss / trade": mean_(d["Loss duration (s)"]),
+                  "Highest profit reached": float(d["Highest profit (pts)"].max()), "Deepest loss reached": float(d["Lowest profit (pts)"].min())}
+    F = out["findings"]
+    wd, ld = mean_(d.loc[W, "Duration (s)"]), mean_(d.loc[Lz, "Duration (s)"])
+    if np.isfinite(wd) and np.isfinite(ld):
+        if ld > 1.3 * wd:
+            F.append(("warn", f"Losers stay open **{fmt_dur(ld)}** on average vs **{fmt_dur(wd)}** for winners - slow losers are dragging; a **maximum holding time** around the winners' typical duration would cut them."))
+        elif ld < 0.7 * wd:
+            F.append(("warn", f"Losers are closed after **{fmt_dur(ld)}** on average but winners need **{fmt_dur(wd)}** - stops fire early; a **minimum holding time** / wider stop may let more trades mature."))
+        else:
+            F.append(("ok", f"Winners ({fmt_dur(wd)}) and losers ({fmt_dur(ld)}) are open for similar times - duration is not the main flaw."))
+    tp, tl = mean_(d["Profit duration (s)"]), mean_(d["Loss duration (s)"])
+    F.append(("info", f"On average a trade is in profit for **{fmt_dur(tp)}** and in loss for **{fmt_dur(tl)}** (candle closes vs entry)."))
+    a_ = X.atr(14)[start:]
+    atr = float(np.nanmedian(a_)) if np.isfinite(a_).any() else float(np.nanmedian(X.h - X.l))
+    mae_w = (-d.loc[W, "Lowest profit (pts)"]).to_numpy()
+    mfe_all = d["Highest profit (pts)"].to_numpy()
+    sl_a = max(float(np.percentile(mae_w, 80)) * 1.1, 0.25 * atr) if len(mae_w) else max(float(np.percentile(-d["Lowest profit (pts)"], 60)), 0.5 * atr)
+    tg_a = max(float(np.percentile(mfe_all, 50)), 0.5 * atr)
+    out["sl_a"], out["tg_a"], out["atr"] = sl_a, tg_a, atr
+    F.append(("info", f"Data-driven SL **{sig4(sl_a):g} pts** (covers 80% of the winners' dips ×1.1) and target **{sig4(tg_a):g} pts** (median best run of all trades)."))
+    sig, info, gap, px = build_signals(X, cfg, start)
+    base = r["m"]
+    base_n = max(3, int(0.5 * base["Total trades"]))
+    dsec = d["Duration (s)"].to_numpy()
+    mins = [0.0, sec, 2 * sec]
+    maxs = sorted({float(np.ceil(np.percentile(dsec, q) / sec) * sec) for q in (50, 75, 90, 100)} | {float(np.ceil(np.percentile(d.loc[W, "Duration (s)"], 75) / sec) * sec) if W.any() else 0.0})
+    maxs = [m for m in maxs if 0 < m <= 100000]
+    can_dur = sec <= 100000 and bool(maxs)
+    if not can_dur:
+        F.append(("info", "Candles are longer than 100 000 s, so a seconds-based holding window cannot be applied on this timeframe."))
+    pairs = [("Current SL / target", None, None), ("Data-driven SL + target", sl_a, tg_a), ("Data-driven SL, 1:2", sl_a, 2 * sl_a)]
+    t0, res, seen = _t.time(), [], set()
+    for nm, sl_, tg_ in pairs:
+        opts = [(False, 0.0, 0.0)] + ([(True, lo, hi) for lo in mins for hi in maxs if hi > lo] if can_dur else [])
+        for on, lo, hi in opts:
+            if _t.time() - t0 > budget:
+                break
+            key = (nm, on, lo, hi)
+            if key in seen or (sl_ is None and not on):
+                continue
+            seen.add(key)
+            c2 = dict(cfg)
+            ov = {}
+            if sl_ is not None:
+                c2.update(sl_mode="Custom points", sl_pts=sig4(sl_), tg_mode="Custom points", tg_pts=sig4(tg_))
+                ov.update({"sb_sl_mode": "Custom points", "sb_sl_pts": float(sig4(sl_)), "sb_tg_mode": "Custom points", "sb_tg_pts": float(sig4(tg_))})
+            if on:
+                c2["dur"] = {"on": True, "min": int(lo), "max": int(hi)}
+                ov.update({"sb_dur": True, "sb_dur_min": int(lo), "sb_dur_max": int(hi)})
+            else:
+                c2["dur"] = {"on": False, "min": 0, "max": 0}
+            try:
+                m = compute_metrics(pd.DataFrame(simulate(X, sig, start, c2, px)))
+            except Exception:  # noqa
+                continue
+            if m["Total trades"] < base_n:
+                continue
+            res.append({"Name": nm, "SL (pts)": (f"{sig4(sl_):g}" if sl_ is not None else "current"), "Target (pts)": (f"{sig4(tg_):g}" if sl_ is not None else "current"),
+                        "Min s": int(lo) if on else None, "Max s": int(hi) if on else None, "Trades": m["Total trades"], "Accuracy %": m["Accuracy %"],
+                        "Net PnL": m["PnL after charges"], "Profit factor": m["Profit factor"], "Max DD": m["Max drawdown"], "Expectancy": m["Expectancy"], "_ov": ov})
+    res.sort(key=lambda x: -x["Net PnL"])
+    out["recs"] = res[:8]
+    out["base"] = base
+    out["partial"] = _t.time() - t0 > budget
+    return out
+
+
+def apply_bt_dur(i):
+    D = st.session_state.get("bt_ts") or {}
+    rows = D.get("recs") or []
+    if i >= len(rows):
+        return
+    x = rows[i]
+    for k, v in x["_ov"].items():
+        st.session_state[k] = v
+    bits = []
+    if "sb_sl_pts" in x["_ov"]:
+        bits.append(f"SL {x['SL (pts)']} / target {x['Target (pts)']} pts")
+    if x["_ov"].get("sb_dur"):
+        bits.append(f"duration enabled: min {x['Min s']} s, max {x['Max s']} s")
+    st.session_state["_applied_msg"] = "Applied to sidebar: " + "; ".join(bits) + ". Run the backtest again to confirm."
+
+
+def bt_trade_ui(r):
+    c = r["cfg"]
+    if c["strategy"] == STRADDLE or "full" not in r or r["tr"] is None or len(r["tr"]) == 0:
+        return
+    with st.expander("📈 Trade profit / loss & duration analysis - recommend SL, target and time in trade"):
+        st.caption("For every trade: the highest and lowest profit it reached, how long it was in profit and in loss, and its average profit / loss while open "
+                   "(candle closes vs entry). Then SL, target and a minimum / maximum holding time are re-tested on the same signals.")
+        if st.button("📊 Analyse trades", type="primary", key="bts_run"):
+            with st.spinner("Measuring trades and testing SL / target / duration windows…"):
+                st.session_state["bt_ts"] = bt_trade_stats(r)
+        D = st.session_state.get("bt_ts")
+        if not D or D.get("key") != (len(r["tr"]), str(r["tr"]["Entry Time (IST)"].iloc[0]), round(float(r["tr"]["Net PnL"].sum()), 2)):
+            st.info("Press **Analyse trades** for this back-test.")
+            return
+        d = D["trades"]
+        if d.empty:
+            return
+        A = D["avg"]
+        st.markdown("##### Overall averages")
+        m1 = st.columns(4)
+        m1[0].metric("Avg profit / winner (pts)", f"{A['Average profit (pts / winning trade)']:,.2f}")
+        m1[1].metric("Avg loss / loser (pts)", f"{A['Average loss (pts / losing trade)']:,.2f}")
+        m1[2].metric("Avg profit duration", fmt_dur(A["Average profit duration (winners)"]))
+        m1[3].metric("Avg loss duration", fmt_dur(A["Average loss duration (losers)"]))
+        m2 = st.columns(4)
+        m2[0].metric("Avg net ₹ / winner", f"{A['Average net profit (₹ / winner)']:,.0f}")
+        m2[1].metric("Avg net ₹ / loser", f"{A['Average net loss (₹ / loser)']:,.0f}")
+        m2[2].metric("Avg time in profit / trade", fmt_dur(A["Avg time in profit / trade"]))
+        m2[3].metric("Avg time in loss / trade", fmt_dur(A["Avg time in loss / trade"]))
+        icon = {"warn": "⚠️", "ok": "✅", "info": "ℹ️"}
+        for kind, txt in D["findings"]:
+            st.markdown(f"- {icon[kind]} {txt}")
+        x = d["#"]
+        f1 = go.Figure()
+        f1.add_trace(go.Scatter(x=x, y=d["Highest profit (pts)"], mode="lines+markers", name="Highest profit", line=dict(color="#00e676", width=2)))
+        f1.add_trace(go.Scatter(x=x, y=d["Lowest profit (pts)"], mode="lines+markers", name="Lowest profit (deepest loss)", line=dict(color="#ff5252", width=2)))
+        f1.add_trace(go.Scatter(x=x, y=d["Result (pts)"], mode="lines", name="Final result", line=dict(color="#ffffff", width=1, dash="dot")))
+        f1.add_hline(y=0, line=dict(color="#888", width=1))
+        f1.update_layout(template="plotly_dark", height=360, title="Each trade: highest profit and lowest profit reached (points)", xaxis_title="Trade #",
+                         yaxis_title="Points vs entry", margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0))
+        plot(brighten(f1), "bts_f1")
+        f2 = go.Figure()
+        f2.add_trace(go.Scatter(x=x, y=d["Profit duration (s)"], mode="lines+markers", name="Time in profit (s)", line=dict(color="#00e676", width=2)))
+        f2.add_trace(go.Scatter(x=x, y=d["Loss duration (s)"], mode="lines+markers", name="Time in loss (s)", line=dict(color="#ff5252", width=2)))
+        f2.add_trace(go.Scatter(x=x, y=d["Duration (s)"], mode="lines", name="Total duration (s)", line=dict(color="#4aa3ff", width=1, dash="dot")))
+        f2.update_layout(template="plotly_dark", height=360, title="Each trade: profit duration and loss duration (seconds in market)", xaxis_title="Trade #",
+                         yaxis_title="Seconds", margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0))
+        plot(brighten(f2), "bts_f2")
+        f3 = go.Figure()
+        f3.add_trace(go.Scatter(x=x, y=d["Avg profit while in profit (pts)"], mode="lines+markers", name="Avg profit while in profit", line=dict(color="#00e676", width=2)))
+        f3.add_trace(go.Scatter(x=x, y=d["Avg loss while in loss (pts)"], mode="lines+markers", name="Avg loss while in loss", line=dict(color="#ff5252", width=2)))
+        f3.add_hline(y=0, line=dict(color="#888", width=1))
+        f3.update_layout(template="plotly_dark", height=340, title="Each trade: average profit / average loss while the trade was open (points)", xaxis_title="Trade #",
+                         yaxis_title="Points vs entry", margin=dict(l=10, r=10, t=50, b=10), legend=dict(orientation="h", y=1.1, x=0))
+        plot(brighten(f3), "bts_f3")
+        st.markdown("##### Recommended SL / target / time in trade (tested on the same signals)")
+        b = D["base"]
+        base_row = {"Name": "Current sidebar setting", "SL (pts)": "current", "Target (pts)": "current", "Min s": None, "Max s": None, "Trades": b["Total trades"],
+                    "Accuracy %": b["Accuracy %"], "Net PnL": b["PnL after charges"], "Profit factor": b["Profit factor"], "Max DD": b["Max drawdown"], "Expectancy": b["Expectancy"]}
+        if D["recs"]:
+            tbl = pd.DataFrame([base_row] + [{k_: v_ for k_, v_ in z.items() if k_ != "_ov"} for z in D["recs"]])
+            st.dataframe(style_pnl(tbl, ["Net PnL", "Expectancy"]), hide_index=True, **STRETCH)
+            best = D["recs"][0]
+            txt = f"**Best: SL {best['SL (pts)']} / target {best['Target (pts)']} pts"
+            if best["Min s"] is not None:
+                txt += f", stay in the trade at least {best['Min s']} s and at most {best['Max s']} s"
+            st.markdown(txt + f"** → net P&L **{best['Net PnL']:,.0f}** vs **{b['PnL after charges']:,.0f}** now; accuracy **{best['Accuracy %']:.1f}%** vs {b['Accuracy %']:.1f}%.")
+            st.caption("Tested on the same candles it is shown on (in-sample) and at candle resolution - confirm on another period before trusting it."
+                       + (" The search stopped early (time budget)." if D.get("partial") else ""))
+            lab = {i_: f"{z['Name']} - SL {z['SL (pts)']} / T {z['Target (pts)']}" + (f" / {z['Min s']}-{z['Max s']} s" if z["Min s"] is not None else "") + f" (net {z['Net PnL']:,.0f})"
+                   for i_, z in enumerate(D["recs"])}
+            p1, p2 = st.columns([3, 1])
+            pk = p1.selectbox("Apply to sidebar", list(lab), format_func=lambda i_: lab[i_], key="bts_pick")
+            p2.button("⬅ Apply to sidebar", on_click=apply_bt_dur, args=(int(pk),), key="bts_apply")
+            st.caption("Applying also ticks the duration checkbox if it was off.")
+        else:
+            st.info("No tested setting kept enough trades - widen the period.")
+        show = d.copy()
+        st.dataframe(show, hide_index=True, **STRETCH)
+        downloads(show, "trade_profit_loss_duration", "bts_dl")
+
+
 def tab_backtest(cfg):
     st.subheader("🧪 Backtesting")
     st.dataframe(pd.DataFrame([cfg_summary(cfg)]), hide_index=True, **STRETCH)
@@ -4676,6 +4981,7 @@ def tab_backtest(cfg):
              info={**{k_: str(v_) for k_, v_ in cfg_summary(c).items()}, **{k_: fmtv(v_) for k_, v_ in list(r["m"].items())[:14]}} if i == 0 else None,
              table=r["tr"][["Entry Time (IST)", "Side", "Entry Price", "Exit Price", "Points", "Net PnL", "Exit Reason"]].tail(25) if i == 0 and len(r["tr"]) else None)
     bt_diagnosis_ui(r)
+    bt_trade_ui(r)
 
 
 # ----------------------------------------------------------------------------
@@ -4740,6 +5046,7 @@ def close_position(L, price, reason, slot="pos"):
                 "Leg": (p.get("leg") or ("CE" if p["side"] == 1 else "PE")) if cfg["strategy"] == STRADDLE else "",
                 "Duration": str(now - pd.Timestamp(p["t_entry"])).split(".")[0]})
     rec["Entry Time (IST)"] = fmt_ts(p["t_entry"])
+    rec["Duration (s)"] = round(mkt_seconds(p["t_entry"], now, cfg["sym"]), 1)
     if p.get("leg"):
         rec["Recommendation"] = f"BUY {p['leg']}"
         rec["Strike"] = (L.get("st") or {}).get("K", {}).get(p["leg"])
@@ -4976,9 +5283,18 @@ def live_tick(L):
                 close_position(L, px, "Expiry square-off", slot)
                 continue
             Xl = st_leg_ctx(X, cfg, pos["leg"], s_["K"][pos["leg"]], s_["exp"], s_["iv"])
-        r = check_exit(pos, px, px, None)                    # tick mode: SL/target vs LTP
+        don, dmin, dmax = dur_cfg(cfg)
+        el = mkt_seconds(pos["t_entry"], now_, cfg["sym"]) if don else 0.0
+        hold = don and el < dmin                              # inside the minimum holding time: no exit yet
+        r = None if hold else check_exit(pos, px, px, None)   # tick mode: SL/target vs LTP
         if r:
             close_position(L, r[0], r[1], slot)
+            continue
+        if don and el >= dmax:
+            close_position(L, px, "Max duration exit", slot)
+            continue
+        if (not pos.get("leg")) and session_rule(cfg, tf) and now_.weekday() < 5 and now_.strftime("%H:%M") >= "15:29":
+            close_position(L, px, "Session close square-off", slot)
             continue
         adds = scale_adds(pos, cfg, px, px, None, fill=px)
         if adds:
@@ -4987,7 +5303,7 @@ def live_tick(L):
         if i >= 1 and X.t[i] != pos["last_bar"]:
             pos["last_bar"] = X.t[i]
             bar_trails(pos, Xl, i, cfg)
-            why = signal_exit(pos, Xl, i, cfg, sig)
+            why = None if hold else signal_exit(pos, Xl, i, cfg, sig)
             if why:
                 close_position(L, px, why, slot)
     if not L["running"]:
