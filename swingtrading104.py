@@ -10377,6 +10377,21 @@ def ss_features(X):
     return F
 
 
+def ss_pick(idx, sim, H):
+    """One representative per cluster of nearby bars: bars less than H candles after the first bar of a cluster belong to the SAME move (their
+    look-forward windows overlap), so only the most similar one is kept. Without this a single rally is counted two or three times
+    (e.g. 4-5 days apart) and the 'number of similar past moves', their dates and the win-rate look better supported than they are."""
+    out, grp = [], []
+    for i in sorted(int(x) for x in idx):
+        if grp and i - grp[0] >= H:
+            out.append(max(grp, key=lambda q: (sim[q] if np.isfinite(sim[q]) else -1.0)))
+            grp = []
+        grp.append(i)
+    if grp:
+        out.append(max(grp, key=lambda q: (sim[q] if np.isfinite(sim[q]) else -1.0)))
+    return out
+
+
 def ss_analyse(df, tf, P):
     """-> (setup rows, episode rows, note)."""
     from numpy.lib.stride_tricks import sliding_window_view as swv
@@ -10418,6 +10433,8 @@ def ss_analyse(df, tf, P):
                 else:
                     mae, kpk = Wh[i, :kr + 1].max() / c0[i] - 1, int(np.argmin(Wl[i]))
                 eps.append(dict(i=i, peak=i + 1 + kpk, bars=kpk + 1, move=float(gain[i] * 100), mae=float(max(mae, 0) * 100), sim=float(sim[i])))
+            keep = set(ss_pick([e_["i"] for e_ in eps], sim, H))      # one episode per move (see ss_pick)
+            eps = [e_ for e_ in eps if e_["i"] in keep]
         good = sorted([e for e in eps if e["sim"] >= P["thr"]], key=lambda e: -e["sim"])
         best = max((e["sim"] for e in eps), default=0.0)
         if len(good) < P["min_n"]:
@@ -10429,11 +10446,7 @@ def ss_analyse(df, tf, P):
         tgt = {SS_TGT[0]: float(np.percentile(moves, 25)), SS_TGT[1]: float(np.median(moves))}.get(P["tgt_mode"], P["r"])
         tgt = max(tgt, P["r"])
         cand = np.flatnonzero((sim[:m] >= P["thr"]) & ok[:m])
-        chosen, lasti = [], -10 ** 9
-        for i in cand:
-            if i - lasti >= max(H // 2, 1):
-                chosen.append(int(i))
-                lasti = int(i)
+        chosen = ss_pick(cand, sim, H)
         rets = []
         for i in chosen:
             e0 = X.c[i]
@@ -10552,7 +10565,7 @@ def ss_watch_check(key, sym, side_long, e, sl, tg, price, prev):
     return out
 
 
-def tab_similar(cfg):
+def _tab_similar_body(cfg):
     st.subheader("🧬 Similar set-ups (past move → same set-up forming now)")
     st.caption("1) finds every past **≥ r % move** within N candles, 2) describes the technical set-up just before each (RSI, distance from EMAs, range compression, "
                "position in range, volume, MACD…), 3) checks whether **today's candle looks like those set-ups**, and 4) turns the best matches into an entry / SL / target. "
@@ -10713,6 +10726,257 @@ def tab_similar(cfg):
                 st.caption("Sound is off - tick '🔔 Play a sound…' in the sidebar to hear the alerts.")
         st.fragment(run_every=wev)(watch_panel)()
     st.caption("Statistical look-alike search on past price action - similar set-ups raise the odds but never guarantee the outcome. Educational, not investment advice.")
+
+
+# ----------------------------------------------------------------------------
+# Similar set-ups: walk-forward back-test + SL / target optimiser
+# ----------------------------------------------------------------------------
+def ss_wf_signals(df, tf, P):
+    """Walk-forward signals: on every candle t (after a warm-up) repeat the tab's search using ONLY moves that were already complete at t
+    (their look-forward window ended at or before t) and scale the features with the warm-up data only. A signal exists when enough
+    different past moves (one per cluster, see ss_pick) look like candle t. -> (Ctx, [(t, side, SL %, target %, similarity, n_similar)], note)."""
+    from numpy.lib.stride_tricks import sliding_window_view as swv
+    X = Ctx(df, tf, 3)
+    n, H, r = X.n, int(P["H"]), P["r"] / 100.0
+    if n < max(250, H + 150):
+        return X, [], f"only {n} candles (need ≥ {max(250, H + 150)})"
+    F = ss_features(X)
+    names = [k for k in P["feats"] if k in F and not (k.startswith("Volume") and not np.isfinite(F[k]).any())]
+    if len(names) < 2:
+        return X, [], "fewer than 2 usable features"
+    M = np.column_stack([F[k] for k in names])
+    ok = np.isfinite(M).all(axis=1)
+    warm = int(max(150, 0.35 * n))
+    if ok[:warm].sum() < 80:
+        return X, [], "not enough indicator history in the warm-up"
+    mu, sd = M[:warm][ok[:warm]].mean(0), M[:warm][ok[:warm]].std(0)
+    sd[sd == 0] = 1.0
+    Z = np.clip((M - mu) / sd, -4, 4)
+    m = n - H
+    Wh, Wl, c0 = swv(X.h[1:], H)[:m], swv(X.l[1:], H)[:m], X.c[:m]
+    ar = np.arange(m)
+    atr = np.asarray(X.atr(14), float)
+    raw, MOVE, MAE = {}, {}, {}
+    for side in P["dirs"]:
+        up = side == "Up"
+        if up:
+            gain = Wh.max(1) / c0 - 1
+            kr = np.argmax(Wh >= (c0 * (1 + r))[:, None], axis=1)
+            mae = 1 - np.minimum.accumulate(Wl, axis=1)[ar, kr] / c0
+        else:
+            gain = 1 - Wl.min(1) / c0
+            kr = np.argmax(Wl <= (c0 * (1 - r))[:, None], axis=1)
+            mae = np.maximum.accumulate(Wh, axis=1)[ar, kr] / c0 - 1
+        raw[side] = np.flatnonzero((gain >= r) & ok[:m])
+        MOVE[side], MAE[side] = gain * 100, np.maximum(mae, 0) * 100
+    buf = np.full(n, np.nan)
+    sigs = []
+    for t in range(warm, n - 2):
+        if not ok[t] or not np.isfinite(atr[t]) or atr[t] <= 0:
+            continue
+        best = None
+        for side in P["dirs"]:
+            rw = raw[side]
+            el = rw[:int(np.searchsorted(rw, t - H, side="right"))]
+            if len(el) < P["min_n"]:
+                continue
+            sims = 100.0 * np.exp(-0.5 * (np.sqrt(((Z[el] - Z[t]) ** 2).mean(1)) / 0.8) ** 2)
+            if sims.max() < P["thr"]:
+                continue
+            buf[el] = sims
+            reps = ss_pick(el, buf, H)
+            good = sorted([i for i in reps if buf[i] >= P["thr"]], key=lambda i: -buf[i])
+            if len(good) < P["min_n"]:
+                continue
+            use = good[:int(P["kmax"])]
+            atrp = float(atr[t] / X.c[t]) * 100
+            slp = float(np.clip(np.percentile([MAE[side][i] for i in use], 75), max(atrp, 0.5), max(3 * atrp, 0.5)))
+            mv = [MOVE[side][i] for i in use]
+            tgt = {SS_TGT[0]: float(np.percentile(mv, 25)), SS_TGT[1]: float(np.median(mv))}.get(P["tgt_mode"], P["r"])
+            tgt = max(tgt, P["r"])
+            sc = float(np.mean([buf[i] for i in use]))
+            if best is None or sc > best[4]:
+                best = (t, 1 if side == "Up" else -1, slp, tgt, sc, len(good))
+        if best:
+            sigs.append(best)
+    return X, sigs, ""
+
+
+def ss_bt_run(X, sigs, cfg, sym, tf, H, fixed=None, hold=None):
+    """Replay the signals one trade at a time (no overlap): entry at the NEXT candle's open, SL checked before target, exit after `hold` candles."""
+    n, o, h, l, c, T = X.n, X.o, X.h, X.l, X.c, X.t
+    sec = TF_MIN.get(tf, 1) * 60.0
+    hold = int(hold or H)
+    out, free = [], 0
+    for (t, side, slp, tgt, sc, ng) in sigs:
+        if t < free or t + 1 >= n:
+            continue
+        eb = t + 1
+        e = float(o[eb])
+        sl_, tg_ = (fixed if fixed else (slp, tgt))
+        c2 = {**cfg, "sym": sym, "tf": tf, "sl_mode": "Custom points", "sl_pts": e * sl_ / 100.0, "tg_mode": "Custom points", "tg_pts": e * tg_ / 100.0,
+              "sl_fb": True, "tg_fb": True, "scale": {"on": False}, "act": {"on": False}, "dur": {"on": False}, "prem_native": False}
+        pos = open_pos(c2, side, e, X, t, T[eb])
+        if pos is None:
+            continue
+        res = None
+        for k in range(eb, min(n, eb + hold)):
+            r_ = check_exit(pos, h[k], l[k], o[k])
+            if r_:
+                res = (r_[0], r_[1], k)
+                break
+            price_trails(pos, h[k], l[k], c2)
+        if res is None:
+            kx = min(n, eb + hold) - 1
+            res = (c[kx], f"Time exit ({hold} candles)", kx)
+        xp, why, kx = res
+        rec = make_record(c2, pos, xp, T[kx], why, eb_time=T[eb], dur=(kx - eb + 1) * sec, ext=(float(h[kx]), float(l[kx])))
+        rec.update({"Ticker": sym, "Direction": "Long" if side == 1 else "Short", "SL %": round(sl_, 3), "Target %": round(tg_, 3), "Similarity %": round(sc, 1),
+                    "Similar past moves": ng})
+        out.append(rec)
+        free = kx
+    return out
+
+
+def ss_extra_metrics(tr):
+    if tr is None or not len(tr):
+        return {}
+    return {"Highest profit (best trade ₹)": float(tr["Net PnL"].max()), "Lowest profit (worst trade ₹)": float(tr["Net PnL"].min()),
+            "Avg highest profit reached (pts)": float(tr["Max Profit (pts)"].mean()), "Avg lowest profit reached (pts)": -float(tr["Max Loss (pts)"].mean()),
+            "Best run-up in any trade (pts)": float(tr["Max Profit (pts)"].max()), "Deepest dip in any trade (pts)": -float(tr["Max Loss (pts)"].max())}
+
+
+def ss_bt_pack(res_by_sym, cfg, hold_fn):
+    tr = pd.DataFrame([x for v in res_by_sym for x in v])
+    if len(tr):
+        tr = tr.sort_values("Entry Time (IST)").reset_index(drop=True)
+    return tr
+
+
+def cb_ss_bt_apply(i):
+    D = st.session_state.get("ss_bt_opt") or []
+    if i >= len(D):
+        return
+    x = D[i]
+    st.session_state.update({"ss_bt_lev": "Fixed % SL / target", "ss_bt_sl": float(x["SL %"]), "ss_bt_tg": float(x["Target %"]), "ss_bt_hold": int(x["Hold (candles)"])})
+    st.session_state["_applied_msg"] = f"Back-test levels set: SL {x['SL %']}% / target {x['Target %']}% / hold {x['Hold (candles)']} candles. Run the back-test again to confirm."
+
+
+def ss_backtest_ui(cfg):
+    R = st.session_state.get("ss_res")
+    if not R or not R.get("data"):
+        return
+    P, tf = R["P"], R["tf"]
+    st.markdown("---")
+    st.markdown("### 🧪 Back-test this similar-set-up strategy")
+    st.caption("Walk-forward, no hindsight: on every candle after a 35% warm-up the search above is repeated using only moves that were **already complete** at that "
+               "candle (one per cluster); when enough past moves look like it (same similarity / number / feature settings as your last search) a trade is taken at the "
+               "**next candle's open**, with SL / target from those analogs (or fixed %), SL checked before target, exit after N candles at the latest. One trade at a time per "
+               "ticker. Quantity, segment and costs come from the sidebar.")
+    syms = list(R["data"])
+    a = st.columns([3, 1.3, 1.3, 1.3])
+    pick = a[0].multiselect("Tickers to back-test", syms, default=syms[:5], key="ss_bt_syms")
+    lev = w_sel("SL / target", "ss_bt_lev", ["From the analogs (as in the table above)", "Fixed % SL / target"], "From the analogs (as in the table above)", box=a[1])
+    fixed = None
+    if lev.startswith("Fixed"):
+        sl_ = w_num("SL %", "ss_bt_sl", 2.0, box=a[2], min_value=0.05, step=0.25)
+        tg_ = w_num("Target %", "ss_bt_tg", 4.0, box=a[3], min_value=0.05, step=0.25)
+        fixed = (float(sl_), float(tg_))
+    hold = int(w_num("Max holding (candles)", "ss_bt_hold", int(P["H"]), min_value=1, box=st))
+    if len(pick) > 15:
+        st.warning("Many tickers - the walk-forward search is slow (a minute or more).")
+    if st.button("▶ Run similar-set-up back-test", type="primary", key="ss_bt_run", disabled=not pick):
+        sg, res, errs = {}, [], []
+        prog = st.progress(0.0)
+        for i, sym in enumerate(pick):
+            prog.progress((i + 1) / len(pick), text=f"{sym} ({i + 1}/{len(pick)})")
+            try:
+                X, sigs, note = ss_wf_signals(R["data"][sym], tf, P)
+            except Exception as e:  # noqa
+                errs.append(f"{sym}: {type(e).__name__}: {e}")
+                continue
+            if note:
+                errs.append(f"{sym}: {note}")
+                continue
+            sg[sym] = (X, sigs)
+            res.append(ss_bt_run(X, sigs, cfg, sym, tf, int(P["H"]), fixed, hold))
+        prog.empty()
+        tr = ss_bt_pack(res, cfg, None)
+        st.session_state["ss_bt"] = {"tr": tr, "m": compute_metrics(tr), "x": ss_extra_metrics(tr), "sg": sg, "errs": errs, "tf": tf, "H": int(P["H"]),
+                                     "n_sig": {k: len(v[1]) for k, v in sg.items()}, "lev": lev, "hold": hold}
+        st.session_state.pop("ss_bt_opt", None)
+    B = st.session_state.get("ss_bt")
+    if not B:
+        return
+    for e_ in B["errs"]:
+        st.caption(f"⚠ {e_}")
+    tr = B["tr"]
+    if not len(tr):
+        st.info(f"No trades: signals per ticker {B['n_sig']}. Lower the minimum similarity, the % move or the minimum number of past moves.")
+        return
+    st.markdown(f"**{len(tr)} trades** from signals {B['n_sig']} · {B['lev']} · max hold {B['hold']} candles")
+    show_metrics(B["m"])
+    st.markdown("##### Highest / lowest profit")
+    x = B["x"]
+    cs = st.columns(len(x))
+    for c_, (k_, v_) in zip(cs, x.items()):
+        c_.metric(k_, f"{v_:,.2f}")
+    cols = ["Ticker", "Direction", "Entry Time (IST)", "Exit Time (IST)", "Entry Price", "Exit Price", "SL Price", "Target Price", "SL %", "Target %", "Points", "Return %",
+            "Net Return %", "Qty", "PnL", "Charges", "Net PnL", "Highest Price", "Lowest Price", "Max Profit (pts)", "Max Loss (pts)", "Duration (s)", "Exit Reason",
+            "Similarity %", "Similar past moves"]
+    tt = tr[[c_ for c_ in cols if c_ in tr.columns]]
+    st.dataframe(style_pnl(tt, ["Points", "PnL", "Net PnL"]), hide_index=True, **STRETCH)
+    downloads(tt, "similar_setups_backtest", "ss_bt_dl")
+    fg = go.Figure(go.Scatter(x=list(range(1, len(tr) + 1)), y=tr["Net PnL"].cumsum(), mode="lines+markers", line=dict(color="#26a69a", width=2), name="Cumulative net P&L"))
+    fg.add_hline(y=0, line=dict(color="#888", width=1))
+    fg.update_layout(template="plotly_dark", height=320, title="Cumulative net P&L by trade (all tickers, in time order)", xaxis_title="Trade #", yaxis_title="₹",
+                     margin=dict(l=10, r=10, t=50, b=10))
+    plot(brighten(fg), "ss_bt_eq")
+    # ---- optimiser -------------------------------------------------------------------------------------------------
+    st.markdown("##### Optimise SL / target / holding time")
+    st.caption("Re-plays the SAME signals with a grid of fixed SL %, reward:risk and holding times, ranked by net P&L. In-sample - confirm on another period / ticker set.")
+    ob = st.columns([1, 1, 2])
+    mintr = int(ob[0].number_input("Min trades", min_value=1, value=max(3, len(tr) // 3), step=1, key="ss_bt_mint"))
+    if ob[1].button("⚙ Optimise SL / target", key="ss_bt_optb"):
+        import time as _t
+        allsl = [s_[2] for v in B["sg"].values() for s_ in v[1]]
+        s0 = float(np.median(allsl)) if allsl else 2.0
+        rows, t0 = [], _t.time()
+        prog = st.progress(0.0, text="Testing combinations…")
+        grid = [(round(s0 * ms, 3), rr, hd) for ms in (0.5, 0.75, 1.0, 1.5, 2.0) for rr in (1.0, 1.5, 2.0, 3.0, 4.0)
+                for hd in sorted({max(3, B["hold"] // 2), B["hold"], 2 * B["hold"]})]
+        for gi, (slp, rr, hd) in enumerate(grid):
+            if _t.time() - t0 > 90:
+                break
+            prog.progress((gi + 1) / len(grid))
+            tt_ = ss_bt_pack([ss_bt_run(X_, sg_, cfg, sy_, B["tf"], B["H"], (slp, round(slp * rr, 3)), hd) for sy_, (X_, sg_) in B["sg"].items()], cfg, None)
+            if len(tt_) < mintr:
+                continue
+            m_ = compute_metrics(tt_)
+            ex_ = ss_extra_metrics(tt_)
+            rows.append({"SL %": slp, "Target %": round(slp * rr, 3), "R:R": rr, "Hold (candles)": hd, "Trades": m_["Total trades"], "Accuracy %": m_["Accuracy %"],
+                         "Net PnL": m_["PnL after charges"], "Profit factor": m_["Profit factor"], "Max DD": m_["Max drawdown"], "Expectancy": m_["Expectancy"],
+                         "Highest profit (best trade ₹)": ex_["Highest profit (best trade ₹)"], "Lowest profit (worst trade ₹)": ex_["Lowest profit (worst trade ₹)"],
+                         "Avg highest profit (pts)": ex_["Avg highest profit reached (pts)"], "Avg lowest profit (pts)": ex_["Avg lowest profit reached (pts)"]})
+        prog.empty()
+        rows.sort(key=lambda z: -z["Net PnL"])
+        st.session_state["ss_bt_opt"] = rows[:15]
+    O = st.session_state.get("ss_bt_opt")
+    if O is not None:
+        if not O:
+            st.info("No combination kept enough trades - lower 'Min trades'.")
+        else:
+            st.dataframe(style_pnl(pd.DataFrame(O), ["Net PnL", "Expectancy", "Highest profit (best trade ₹)", "Lowest profit (worst trade ₹)"]), hide_index=True, **STRETCH)
+            lab = {i_: f"SL {z['SL %']}% / T {z['Target %']}% / hold {z['Hold (candles)']} (net {z['Net PnL']:,.0f})" for i_, z in enumerate(O)}
+            p1, p2 = st.columns([3, 1])
+            pk = p1.selectbox("Use in the back-test", list(lab), format_func=lambda i_: lab[i_], key="ss_bt_pick")
+            p2.button("⬅ Use these levels", on_click=cb_ss_bt_apply, args=(int(pk),), key="ss_bt_use")
+            downloads(pd.DataFrame(O), "similar_setups_optimisation", "ss_bt_dl2")
+
+
+def tab_similar(cfg):
+    _tab_similar_body(cfg)
+    ss_backtest_ui(cfg)
 
 
 # ----------------------------------------------------------------------------
