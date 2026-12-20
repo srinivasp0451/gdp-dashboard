@@ -8358,15 +8358,12 @@ OP_SF_MEAS = ["Expires worthless / OTM (seller's win)", "Seller profits (stays b
               "Buyer reaches break-even at expiry", "Buyer reaches the target multiple at expiry"]
 
 
-def op_setup_finder(spot, stp, atm, sig, iv, days, model, drift, tgt_mult):
-    """Section at the bottom of the tab: scan every CE / PE strike of the chosen expiry, keep those whose MODEL premium lies in your range
-    and whose chosen probability is at least your threshold."""
-    st.markdown("---")
-    st.markdown("#### 🎯 Setup finder - strikes in a premium range with a high probability")
-    st.caption("Instead of checking strikes one by one: set a premium range (for example 10-15, or 20-30) and a probability threshold. Every CE / PE strike of the "
-               "expiry chosen above (same IV, days, distribution and drift) is priced with the model; the ones whose premium falls in the range and whose "
-               "probability is at least your threshold are listed. Premiums are MODEL values - real market premiums differ (skew, supply / demand), so check them "
-               "on your broker screen.")
+def _op_sf_scan(spot, stp, atm, sig, iv, days, model, drift, tgt_mult):
+    """Scan every CE / PE strike of the chosen expiry, keep those whose MODEL premium lies in your range and whose chosen probability is at least your threshold."""
+    st.markdown("##### 🔎 Scan: strikes in a premium range with a high probability")
+    st.caption("Set a premium range (for example 10-15, or 20-30) and a probability threshold. Every CE / PE strike of the expiry above is priced with the model; "
+               "the ones whose premium falls in the range and whose probability is at least your threshold are listed. Premiums are MODEL values - real market "
+               "premiums differ (skew, supply / demand), so check them on your broker screen.")
     a = st.columns([1, 1, 1.4, 1, 1])
     pmin = w_num("Premium from (₹)", "pp_sf_pmin", 10.0, box=a[0], min_value=0.0, step=1.0, format="%.2f")
     pmax = w_num("Premium to (₹)", "pp_sf_pmax", 15.0, box=a[1], min_value=0.0, step=1.0, format="%.2f")
@@ -8424,6 +8421,203 @@ def op_setup_finder(spot, stp, atm, sig, iv, days, model, drift, tgt_mult):
                 "Lower the threshold or change the range / expiry.")
     with st.expander(f"All {len(d)} strikes in the premium range"):
         st.dataframe(bold_cols(d.sort_values(["Type", "Strike"]).reset_index(drop=True), ["Probability %"]), hide_index=True, **STRETCH)
+
+
+def op_market(sym):
+    """(spot-series dict, VIX dict) with last / prev close and 30-day realised vol; shares the tab's cache."""
+    cache = st.session_state.setdefault("pp_cache", {})
+    if sym not in cache or R16_VIX not in cache:
+        with st.spinner("Fetching spot / VIX (0.3 s throttled)…"):
+            for x in dict.fromkeys([sym, R16_VIX]):
+                if x in cache:
+                    continue
+                df, ms = _yf_history(x, "1d", period="3mo")
+                if df is None:
+                    cache[x] = {"last": None, "prev": None, "hv": None, "msg": ms}
+                    continue
+                c = df["Close"].dropna()
+                hv = float(np.log(c / c.shift(1)).dropna().tail(30).std() * math.sqrt(252) * 100) if len(c) > 5 else None
+                cache[x] = {"last": float(c.iloc[-1]), "prev": float(c.iloc[-2]) if len(c) > 1 else float(c.iloc[-1]), "hv": hv, "msg": None}
+    return cache.get(sym, {}), cache.get(R16_VIX, {})
+
+
+def op_level_p(S, p_above, sig, model, drift):
+    """Underlying level X with P(S_T > X) = p_above (bisection; the probability falls as X rises)."""
+    lo, hi = S * 0.02, S * 6.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if op_prob_above(S, mid, sig, model, drift) > p_above:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def op_bs(S, K, T, ivd, is_call):
+    c_, p_ = bs_straddle(S, K, T, ivd, 0.0)
+    return float(c_ if is_call else p_)
+
+
+def op_level_for(target, K, is_call, T, ivd, S0):
+    """Underlying level at which the model premium equals `target` (None if it can't be reached between 0.2× and 3× spot)."""
+    lo, hi = S0 * 0.2, S0 * 3.0
+    flo, fhi = op_bs(lo, K, T, ivd, is_call), op_bs(hi, K, T, ivd, is_call)
+    inc = is_call
+    if not (min(flo, fhi) <= target <= max(flo, fhi)):
+        return None
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        v = op_bs(mid, K, T, ivd, is_call)
+        if (v < target) == inc:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def n_in_10(p):
+    return f"{p * 10:.1f} in 10"
+
+
+def op_inputs_panel(basis, up):
+    """Own inputs for the Setup finder: ticker, spot, VIX, IV, expiry, CE / PE strike and premium. -> dict or None."""
+    same = w_chk("Use the ticker / spot / VIX / IV / expiry from the top of this tab (untick to enter your own below)", "pp_sf_same", False)
+    if same:
+        return up
+    sym, _lab = ticker_single("pp_sf")
+    if is_pair(sym):
+        st.info("Pick a single (non-ratio) ticker for option work.")
+        return None
+    cs, cv = op_market(sym)
+    idx = index_name(sym) is not None
+    s = slug(sym)
+    key = lambda n: f"pp_sf_{n}_{s}"  # noqa: E731
+    spot_def, vix_def = cs.get("last") or 0.0, cv.get("last") or 14.0
+    iv_def = vix_def if idx else (cs.get("hv") or vix_def)
+    a = st.columns(4)
+    spot = w_num("Underlying spot", key("spot"), round(spot_def, 2), box=a[0], min_value=0.0, format="%.2f")
+    vix = w_num("India VIX", "pp_sf_vix", round(vix_def, 2), box=a[1], min_value=0.0, format="%.2f")
+    iv = w_num("IV % used" + (" (index: default = India VIX)" if idx else " (default: 30d realised vol)"), key("iv"), round(float(iv_def), 2), box=a[2], min_value=0.0, format="%.2f")
+    kind = a[3].selectbox("Expiry cycle", ["Weekly", "Monthly"], key="pp_sf_kind")
+    if not spot:
+        st.warning(f"No spot could be fetched ({cs.get('msg')}). Enter it manually.")
+        return None
+    today = pd.Timestamp.now(tz=IST).date()
+    st.session_state.setdefault(key("exp" + kind), expiry_on_or_after(today, sym, kind))
+    b = st.columns(3)
+    expiry = b[0].date_input("Expiry date (edit if a holiday shifts it)", key=key("exp" + kind))
+    cal_days = max((expiry - today).days, 0)
+    trd = int(np.busday_count(today, expiry)) if expiry > today else 0
+    days = w_num("Days remaining", key("days" + basis[:3] + str(expiry)), float(cal_days if basis.startswith("Calendar") else trd), box=b[1], min_value=0.0, step=0.25, format="%.2f")
+    step = STRIKE_STEP.get(index_name(sym) or "", None)
+    if step is None:
+        step = max(round(10 ** math.floor(math.log10(spot)) / 20, 2), 0.05) if spot >= 20 else 0.5
+    stp = w_num("Strike step", key("step"), float(step), box=b[2], min_value=0.01, format="%.2f")
+    sig = op_sigma(iv, days if days > 0 else 1e-6, basis)
+    atm = round(spot / stp) * stp
+    strikes = {}
+    d = st.columns(4)
+    for j, (nm, is_call) in enumerate((("CE", True), ("PE", False))):
+        far = round(spot * (1 + (1 if is_call else -1) * 1.0 * sig) / stp) * stp
+        K = w_num(f"{nm} strike", key("k" + nm), float(far), box=d[2 * j], min_value=0.0, step=float(stp), format="%.2f")
+        mp = round(max(op_expected_payoff(spot, K, max(sig, 1e-9), "Lognormal", is_call, 0.0), 0.05), 2)
+        pr = w_num(f"{nm} premium ₹ (default = model; type the market price)", key(f"p{nm}{K:g}"), mp, box=d[2 * j + 1], min_value=0.05, step=0.5, format="%.2f")
+        strikes[nm] = (float(K), float(pr))
+    return {"sym": sym, "spot": float(spot), "vix": float(vix), "iv": float(iv), "days": float(days), "stp": float(stp), "atm": atm, "sig": sig, "strikes": strikes,
+            "expiry": expiry}
+
+
+def op_move_block(ctx, model, drift, basis):
+    st.markdown("##### 🎚 Premium-move probability - how often does the premium move that much?")
+    st.caption("Pick a move for the premium (absolute ₹ points or % of the premium) and how many times out of 10 you need it. The premium's move is converted into the "
+               "underlying level that would cause it (Black-Scholes at your IV, today's time value), then the model gives the chance the underlying gets there: "
+               "**touch** = at any time before expiry (≈ 2 × the expiry probability), **at expiry** = the premium would then be pure intrinsic value.")
+    a = st.columns(4)
+    mode = a[0].selectbox("Move defined as", ["Absolute points (₹)", "Percent of premium (%)"], key="pp_mv_mode")
+    dirn = a[1].selectbox("Premium should", ["rise by", "fall by"], key="pp_mv_dir")
+    pct = mode.startswith("Percent")
+    amt = w_num("Amount (% )" if pct else "Amount (₹ points)", "pp_mv_amt_" + ("p" if pct else "a"), 50.0 if pct else 5.0, box=a[2], min_value=0.01, step=5.0 if pct else 1.0, format="%.2f")
+    nin = int(w_num("Needed in N of 10 times", "pp_mv_n", 9, box=a[3], min_value=1, max_value=10, step=1))
+    conf = nin / 10.0
+    T = ctx["days"] / (365.0 if basis.startswith("Calendar") else 252.0)
+    S, sig, ivd = ctx["spot"], ctx["sig"], ctx["iv"] / 100.0
+    rise = dirn.startswith("rise")
+    rows, sums = [], []
+    for nm, is_call in (("CE", True), ("PE", False)):
+        K, prem = ctx["strikes"][nm]
+        base = op_bs(S, K, T, ivd, is_call)
+        for fct in (0.5, 1.0, 1.5, 2.0, 3.0):
+            mv = (prem * amt / 100.0 if pct else amt) * fct
+            tp = prem + mv if rise else max(prem - mv, 0.05)
+            L = op_level_for(base + (tp - prem), K, is_call, T, ivd, S)          # level at which the model premium moves by the same amount
+            need_up = (is_call and rise) or ((not is_call) and not rise)
+            if L is None:
+                pt = pe = None
+            else:
+                pa = op_prob_above(S, L, sig, model, drift)
+                pend = pa if need_up else 1 - pa
+                pt = 1.0 if ((need_up and L <= S) or ((not need_up) and L >= S)) else min(1.0, 2 * pend)
+            X_e = (K + tp) if is_call else (K - tp)
+            up_e = (is_call and rise) or ((not is_call) and not rise)
+            pa_e = op_prob_above(S, X_e, sig, model, drift)
+            pe = pa_e if up_e else 1 - pa_e
+            if (not rise) and tp <= 0.05:
+                pe = 1 - op_prob_above(S, K, sig, model, drift) if is_call else op_prob_above(S, K, sig, model, drift)   # worthless at expiry
+            r = {"Option": f"{nm} {K:g}", "Premium now ₹": round(prem, 2), "Move ₹": round(mv if rise else -mv, 2), "Move %": round((mv if rise else -mv) / prem * 100, 1),
+                 "Target premium ₹": round(tp, 2), "Underlying level needed": None if L is None else round(L, 2),
+                 "Underlying move (pts)": None if L is None else round(L - S, 2), "σ away": None if L is None else round(abs(L - S) / S / sig, 2),
+                 "P(touch before expiry) %": None if pt is None else round(pt * 100, 2), "Touch: times in 10": None if pt is None else round(pt * 10, 1),
+                 "P(at expiry) %": round(pe * 100, 2), "Expiry: times in 10": round(pe * 10, 1),
+                 f"≥ {nin} in 10 (touch)?": ("✅" if (pt is not None and pt >= conf) else "❌")}
+            rows.append(r)
+            if fct == 1.0:
+                sums.append(f"**{nm} {K:g}** (₹{prem:.2f}) {dirn} {'₹' + format(mv, ',.2f') if not pct else format(amt, 'g') + '%'}"
+                            f"{' = ₹' + format(mv, ',.2f') if pct else ''} → touch before expiry: **{'n/a' if pt is None else n_in_10(pt)}** ({'-' if pt is None else format(pt * 100, '.1f')}%), "
+                            f"at expiry: **{n_in_10(pe)}** ({pe * 100:.1f}%)")
+    for sline in sums:
+        st.markdown("- " + sline)
+    dd = pd.DataFrame(rows)
+    st.dataframe(bold_cols(dd, ["P(touch before expiry) %", "P(at expiry) %"]), hide_index=True, **STRETCH)
+    st.caption("The five rows per option are 0.5×, 1×, 1.5×, 2× and 3× of your amount, so you can see how the odds fall as the move gets bigger. "
+               "Touch uses today's time value (no decay), so it is optimistic for moves that take days.")
+    # ---- what is achievable N in 10 times ------------------------------------------------------------------------------
+    st.markdown(f"##### How big a premium move happens **{nin} in 10** times?")
+    q = []
+    for nm, is_call in (("CE", True), ("PE", False)):
+        K, prem = ctx["strikes"][nm]
+        base = op_bs(S, K, T, ivd, is_call)
+        up_lvl = op_level_p(S, conf / 2.0, sig, model, drift)             # underlying touches this level on the upside in `conf` of cases
+        dn_lvl = op_level_p(S, 1 - conf / 2.0, sig, model, drift)         # ... on the downside
+        fav, adv = (up_lvl, dn_lvl) if is_call else (dn_lvl, up_lvl)
+        p_fav = max(prem + op_bs(fav, K, T, ivd, is_call) - base, 0.05)
+        p_adv = max(prem + op_bs(adv, K, T, ivd, is_call) - base, 0.05)
+        hi_q = op_level_p(S, 1 - conf, sig, model, drift)                  # S_T is below this in `conf` of cases
+        lo_q = op_level_p(S, conf, sig, model, drift)                      # S_T is above this in `conf` of cases
+        e_hi = max(hi_q - K, 0.0) if is_call else max(K - lo_q, 0.0)
+        e_lo = max(lo_q - K, 0.0) if is_call else max(K - hi_q, 0.0)
+        q.append({"Option": f"{nm} {K:g}", "Premium now ₹": round(prem, 2),
+                  f"Premium reaches at least ₹ ({nin} in 10, before expiry)": round(p_fav, 2), "Gain ₹": round(p_fav - prem, 2), "Gain %": round((p_fav / prem - 1) * 100, 1),
+                  f"Premium falls to ₹ or lower ({nin} in 10, before expiry)": round(p_adv, 2), "Loss ₹": round(p_adv - prem, 2), "Loss %": round((p_adv / prem - 1) * 100, 1),
+                  f"Premium at expiry ≤ ₹ ({nin} in 10)": round(e_hi, 2), f"Premium at expiry ≥ ₹ ({nin} in 10)": round(e_lo, 2)})
+    st.dataframe(pd.DataFrame(q), hide_index=True, **STRETCH)
+    st.caption(f"Read it as: in {nin} of 10 comparable situations the underlying at least touches the favourable level, so the premium is at least that much higher at some point "
+               "before expiry - and likewise for the adverse side. For far-OTM options the premium usually ends at 0 at expiry (the ≥ column), which is why selling them wins "
+               "most of the time but loses big in the rare other cases. Model values (constant IV, no skew) - not a forecast.")
+
+
+def op_setup_finder(model, drift, basis, up, tgt_mult):
+    st.markdown("---")
+    st.markdown("#### 🎯 Setup finder")
+    st.caption("Enter / select your own market inputs here (ticker or index, spot, India VIX, IV, expiry, CE and PE strike and premium), then scan for strikes by premium "
+               "range and check how often a premium move of a given size (absolute ₹ or %) happens - for example 9 times in 10.")
+    ctx = op_inputs_panel(basis, up)
+    if not ctx:
+        return
+    st.caption(f"Using **{ctx['sym']}** · spot {ctx['spot']:,.2f} · IV {ctx['iv']:.2f}% · {ctx['days']:g} days to expiry ({basis.split(' (')[0].lower()}) · σ to expiry {ctx['sig'] * 100:.2f}%. "
+               "Distribution and drift come from the settings above.")
+    _op_sf_scan(ctx["spot"], ctx["stp"], ctx["atm"], ctx["sig"], ctx["iv"], ctx["days"], model, drift, tgt_mult)
+    st.markdown("---")
+    op_move_block(ctx, model, drift, basis)
 
 
 def tab_optprob(cfg):
@@ -8575,7 +8769,13 @@ def tab_optprob(cfg):
     fg.update_yaxes(showgrid=False, secondary_y=True, visible=False)
     plot(brighten(fg), f"pp_chart_{s}")
     downloads(pd.DataFrame(rows), f"option_probability_{s}", "pp_dl")
-    op_setup_finder(spot, stp, atm, sig, iv, days, model, drift, mult if mode == "Multiple of premium" else (tgt / prem if prem else 10.0))
+    up_ = {"sym": sym, "spot": float(spot), "vix": float(vix), "iv": float(iv), "days": float(days), "stp": float(stp), "atm": atm, "sig": sig, "expiry": expiry,
+           "strikes": {otype[:2]: (float(strike), float(prem))}}
+    for nm_, is_c_ in (("CE", True), ("PE", False)):          # the option type not selected above gets a 1σ strike with its model premium
+        if nm_ not in up_["strikes"]:
+            k_ = round(spot * (1 + (1 if is_c_ else -1) * sig) / stp) * stp
+            up_["strikes"][nm_] = (float(k_), round(max(op_expected_payoff(spot, k_, max(sig, 1e-9), "Lognormal", is_c_, 0.0), 0.05), 2))
+    op_setup_finder(model, drift, basis, up_, mult if mode == "Multiple of premium" else (tgt / prem if prem else 10.0))
     st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
                "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
                "supply / demand. Not investment advice.")
