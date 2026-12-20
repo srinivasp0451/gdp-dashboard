@@ -8354,6 +8354,78 @@ def cb_op_reset():
         del st.session_state[k]
 
 
+OP_SF_MEAS = ["Expires worthless / OTM (seller's win)", "Seller profits (stays beyond break-even)", "Finishes in the money",
+              "Buyer reaches break-even at expiry", "Buyer reaches the target multiple at expiry"]
+
+
+def op_setup_finder(spot, stp, atm, sig, iv, days, model, drift, tgt_mult):
+    """Section at the bottom of the tab: scan every CE / PE strike of the chosen expiry, keep those whose MODEL premium lies in your range
+    and whose chosen probability is at least your threshold."""
+    st.markdown("---")
+    st.markdown("#### 🎯 Setup finder - strikes in a premium range with a high probability")
+    st.caption("Instead of checking strikes one by one: set a premium range (for example 10-15, or 20-30) and a probability threshold. Every CE / PE strike of the "
+               "expiry chosen above (same IV, days, distribution and drift) is priced with the model; the ones whose premium falls in the range and whose "
+               "probability is at least your threshold are listed. Premiums are MODEL values - real market premiums differ (skew, supply / demand), so check them "
+               "on your broker screen.")
+    a = st.columns([1, 1, 1.4, 1, 1])
+    pmin = w_num("Premium from (₹)", "pp_sf_pmin", 10.0, box=a[0], min_value=0.0, step=1.0, format="%.2f")
+    pmax = w_num("Premium to (₹)", "pp_sf_pmax", 15.0, box=a[1], min_value=0.0, step=1.0, format="%.2f")
+    meas = w_sel("Probability of", "pp_sf_meas", OP_SF_MEAS, OP_SF_MEAS[0], box=a[2])
+    thr = w_num("At least (%)", "pp_sf_thr", 90.0, box=a[3], min_value=0.0, max_value=100.0, step=1.0, format="%.1f")
+    mult = tgt_mult
+    if meas.startswith("Buyer reaches the target"):
+        mult = w_num("Target multiple (×)", "pp_sf_mult", float(tgt_mult), box=a[4], min_value=1.0, step=1.0)
+    b = st.columns(3)
+    use_ce = w_chk("Include CE", "pp_sf_ce", True, box=b[0])
+    use_pe = w_chk("Include PE", "pp_sf_pe", True, box=b[1])
+    if pmax < pmin:
+        st.warning("'Premium to' is below 'Premium from' - the two are swapped for the scan.")
+        pmin, pmax = pmax, pmin
+    J = int(min(max(4.5 * sig * spot / stp, 6) + 2, 600))
+    rows = []
+    for is_call, nm in ((True, "CE"), (False, "PE")):
+        if (is_call and not use_ce) or ((not is_call) and not use_pe):
+            continue
+        sg = 1 if is_call else -1
+        for j in range(-J, J + 1):
+            K = atm + j * stp
+            if K <= 0:
+                continue
+            pr = op_expected_payoff(spot, K, max(sig, 1e-9), "Lognormal", is_call, 0.0)
+            if not (pmin <= pr <= pmax):
+                continue
+            f = (lambda v: v) if is_call else (lambda v: 1 - v)
+            p_itm = f(op_prob_above(spot, K, sig, model, drift))
+            p_be = f(op_prob_above(spot, K + sg * max(pr, 0.05), sig, model, drift))
+            p_tg = f(op_prob_above(spot, K + sg * pr * mult, sig, model, drift))
+            P = {OP_SF_MEAS[0]: 1 - p_itm, OP_SF_MEAS[1]: 1 - p_be, OP_SF_MEAS[2]: p_itm, OP_SF_MEAS[3]: p_be, OP_SF_MEAS[4]: p_tg}[meas]
+            rows.append({"Type": nm, "Strike": round(K, 2), "Model premium (₹)": round(pr, 2), "Dist from spot (σ)": round(abs(K - spot) / spot / sig, 2),
+                         "Dist (pts)": round(K - spot, 2), "Probability %": round(P * 100, 2), "≈ 1 in": round(1 / (1 - P), 1) if P < 1 else None,
+                         "P(finish ITM) %": round(p_itm * 100, 2), "P(touch strike before expiry) %": round(min(1.0, 2 * p_itm) * 100, 2)})
+    d = pd.DataFrame(rows)
+    if d.empty:
+        st.info(f"No strike of this expiry has a model premium between ₹{pmin:g} and ₹{pmax:g}. Widen the range (days left: {days:g}, IV {iv:.2f}%).")
+        return
+    hit = d[d["Probability %"] >= thr].sort_values(["Probability %", "Model premium (₹)"], ascending=False)
+    m = st.columns(4)
+    m[0].metric("Strikes in the premium range", len(d))
+    m[1].metric(f"…with probability ≥ {thr:g}%", len(hit))
+    m[2].metric("CE matches", int((hit["Type"] == "CE").sum()))
+    m[3].metric("PE matches", int((hit["Type"] == "PE").sum()))
+    if len(hit):
+        b_ = hit.iloc[0]
+        st.markdown(f"**Best match: {b_['Type']} {b_['Strike']:g} @ ≈ ₹{b_['Model premium (₹)']:.2f} → probability ({meas.split(' (')[0]}) {b_['Probability %']:.2f}%** "
+                    f"({b_['Dist from spot (σ)']:.2f}σ from spot, ≈ 1 in {b_['≈ 1 in']} fails)")
+        st.dataframe(bold_cols(hit.reset_index(drop=True), ["Probability %"]), hide_index=True, **STRETCH)
+        downloads(hit, "option_setup_finder", "pp_sf_dl")
+    else:
+        best = d.sort_values("Probability %", ascending=False).iloc[0]
+        st.info(f"No strike in ₹{pmin:g}-{pmax:g} reaches {thr:g}%. Highest in range: {best['Type']} {best['Strike']:g} at {best['Probability %']:.2f}%. "
+                "Lower the threshold or change the range / expiry.")
+    with st.expander(f"All {len(d)} strikes in the premium range"):
+        st.dataframe(bold_cols(d.sort_values(["Type", "Strike"]).reset_index(drop=True), ["Probability %"]), hide_index=True, **STRETCH)
+
+
 def tab_optprob(cfg):
     st.subheader("🎲 Option premium probability")
     st.caption("How likely is an option to reach the premium you are aiming for? Method: India VIX (annualised) → σ for the days left → "
@@ -8503,6 +8575,7 @@ def tab_optprob(cfg):
     fg.update_yaxes(showgrid=False, secondary_y=True, visible=False)
     plot(brighten(fg), f"pp_chart_{s}")
     downloads(pd.DataFrame(rows), f"option_probability_{s}", "pp_dl")
+    op_setup_finder(spot, stp, atm, sig, iv, days, model, drift, mult if mode == "Multiple of premium" else (tgt / prem if prem else 10.0))
     st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
                "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
                "supply / demand. Not investment advice.")
