@@ -8620,6 +8620,207 @@ def op_setup_finder(model, drift, basis, up, tgt_mult):
     op_move_block(ctx, model, drift, basis)
 
 
+OP_SC_IDX = {"NIFTY (index)": "^NSEI", "BANKNIFTY (index)": "^NSEBANK", "SENSEX (index)": "^BSESN", "FINNIFTY (index)": "NIFTY_FIN_SERVICE.NS"}
+OP_SC_UNI = list(OP_SC_IDX) + ["Nifty 50 stocks (F&O)", "Nifty 100 stocks (F&O)", "Nifty 200 stocks (F&O)"]
+
+
+def op_move_probs(S, K, prem, tp, is_call, T, ivk, sig, model, drift, rise):
+    """(underlying level at which the premium reaches `tp`, P(touch before expiry), P(premium at expiry is at/beyond tp))."""
+    T = max(T, 1.0 / (365.0 * 24.0))
+    base = op_bs(S, K, T, ivk, is_call)
+    L = op_level_for(base + (tp - prem), K, is_call, T, ivk, S)
+    need_up = (is_call and rise) or ((not is_call) and not rise)
+    pt = None
+    if L is not None:
+        pa = op_prob_above(S, L, sig, model, drift)
+        pend = pa if need_up else 1 - pa
+        pt = 1.0 if ((need_up and L <= S) or ((not need_up) and L >= S)) else min(1.0, 2 * pend)
+    pa_e = op_prob_above(S, (K + tp) if is_call else (K - tp), sig, model, drift)
+    return L, pt, (pa_e if need_up else 1 - pa_e)
+
+
+def op_scan_wait():
+    import time as _t
+    d = 3.1 - (_t.time() - st.session_state.get("_pp_scan_t", 0.0))     # Dhan: one option-chain request per 3 seconds
+    if d > 0:
+        _t.sleep(d)
+    st.session_state["_pp_scan_t"] = _t.time()
+
+
+def op_scan_run(creds, syms, exp_date, S):
+    """Fetch each underlying's chain from Dhan and evaluate the premium-move probability of the chosen strikes. -> (rows, errs, info)."""
+    rows, errs, info = [], [], []
+    prog = st.progress(0.0)
+    now = pd.Timestamp.now(tz=IST)
+    for i, sym in enumerate(syms):
+        prog.progress((i + 1) / len(syms), text=f"{sym} ({i + 1}/{len(syms)}) - Dhan allows one option-chain request every 3 s")
+        res = dhan_resolve_underlying(sym)
+        if not res:
+            errs.append(f"{sym}: Dhan has no option chain for it")
+            continue
+        sid, seg = res[0], res[1]
+        exps, e1 = zh_expiries(creds, sid, seg)
+        exps = sorted(str(e) for e in exps)
+        if not exps:
+            errs.append(f"{sym}: no expiries ({e1 or 'empty list'})")
+            continue
+        ex = next((e for e in exps if e >= str(exp_date)), None)
+        if ex is None:
+            errs.append(f"{sym}: no expiry on / after {exp_date}")
+            continue
+        op_scan_wait()
+        spot, cur, err = zh_chain(creds, sid, seg, ex)
+        if cur is None or not spot:
+            errs.append(f"{sym}: {err or 'no spot in the chain'}")
+            continue
+        S_ = S["spot"] if (S["spot"] and len(syms) == 1) else float(spot)
+        exp_ts = pd.Timestamp(ex).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30)
+        cal = max((exp_ts - now).total_seconds() / 86400.0, 0.02)
+        days = cal * (252.0 / 365.0) if not S["basis"].startswith("Calendar") else cal
+        ks = sorted(cur["strike"].unique())
+        if not ks:
+            continue
+        ai = int(np.argmin(np.abs(np.asarray(ks) - S_)))
+        atm = ks[ai]
+        if S["one"]:
+            sel = [ks[int(np.argmin(np.abs(np.asarray(ks) - S["strike"])))]]
+        else:
+            sel = ks[max(0, ai - S["n"]): ai + S["n"] + 1]
+        iv_atm = cur[(cur["strike"] == atm) & (cur["iv"] > 0)]["iv"].mean()
+        iv_d = {"atm": iv_atm, "vix": S["vix"], "own": S["iv"]}[S["ivsrc"]]
+        if not (iv_d and np.isfinite(iv_d) and iv_d > 0):
+            iv_d = S["iv"] if S["iv"] > 0 else 15.0
+            info.append(f"{sym}: no usable IV from the chosen source - used {iv_d:g}%")
+        sig = op_sigma(iv_d, days, S["basis"])
+        T = days / (365.0 if S["basis"].startswith("Calendar") else 252.0)
+        for r in cur[cur["strike"].isin(sel)].itertuples():
+            is_call = r.side == "CE"
+            if (is_call and not S["ce"]) or ((not is_call) and not S["pe"]) or not r.ltp or r.ltp < 0.05:
+                continue
+            prem = float(r.ltp)
+            ivk = (r.iv / 100.0) if r.iv and r.iv > 0 else iv_d / 100.0
+            m_ = S["amt"]
+            if S["mode"] == "abs":
+                mv = m_
+                tp = prem + mv if S["rise"] else max(prem - mv, 0.05)
+            elif S["mode"] == "pct":
+                mv = prem * m_ / 100.0
+                tp = prem + mv if S["rise"] else max(prem - mv, 0.05)
+            else:
+                tp = prem * m_ if S["rise"] else max(prem / m_, 0.05)
+            L, pt, pe = op_move_probs(S_, float(r.strike), prem, tp, is_call, T, ivk, sig, S["model"], S["drift"], S["rise"])
+            P = pt if S["measure"] == "touch" else pe
+            rows.append({"Symbol": sym, "Type": r.side, "Strike": float(r.strike), "Expiry": ex, "Spot": round(S_, 2), "Premium (LTP) ₹": round(prem, 2),
+                         "IV %": round(ivk * 100, 2), "Target premium ₹": round(tp, 2), "Move ₹": round(tp - prem, 2), "Move %": round((tp / prem - 1) * 100, 1),
+                         "Target ×": round(tp / prem, 2), "Underlying level needed": None if L is None else round(L, 2),
+                         "Underlying move (pts)": None if L is None else round(L - S_, 2), "σ away": None if L is None else round(abs(L - S_) / S_ / sig, 2),
+                         "P(touch before expiry) %": None if pt is None else round(pt * 100, 2), "P(at expiry) %": round(pe * 100, 2),
+                         "Probability %": None if P is None else round(P * 100, 2), "Times in 10": None if P is None else round(P * 10, 1),
+                         "OI": r.oi, "Volume": r.vol, "Delta": r.delta})
+    prog.empty()
+    return rows, errs, info
+
+
+def op_scan_ui(cfg, model, drift, basis):
+    st.markdown("---")
+    st.markdown("#### 📡 Live strike scanner (Dhan)")
+    st.caption("Reads the real option chain from Dhan (live premiums, IV, OI, volume) and lists every CE / PE strike whose premium can make the move you want "
+               "(absolute ₹ points, % of premium, or N× premium) with at least your minimum probability before / at the chosen expiry - no manual strike hunting. "
+               "Needs your Dhan client id and access token in the sidebar (tick 'Use Dhan data').")
+    creds = cfg["creds"]
+    ready = bool(creds.get("client_id") and creds.get("token"))
+    if not ready:
+        st.warning("Dhan token missing: enter the client id and access token in the sidebar (tick 'Use Dhan data'). The scan button stays disabled until then.")
+    a = st.columns([3, 2])
+    sel = a[0].multiselect("Scan", OP_SC_UNI, default=["NIFTY (index)"], key="pp_sc_uni")
+    custom = a[1].text_input("…plus custom ticker(s), comma separated", "", key="pp_sc_cus", placeholder="RELIANCE.NS, TCS.NS")
+    cap = int(w_num("Max underlyings to scan (stock universes need 1 Dhan request per 3 s each)", "pp_sc_cap", 20, min_value=1, max_value=250))
+    b = st.columns(4)
+    today = pd.Timestamp.now(tz=IST).date()
+    exp_def = expiry_on_or_after(today, "NIFTY", "Weekly")
+    st.session_state.setdefault("pp_sc_exp", exp_def)
+    exp_date = b[0].date_input("Expiry date (nearest listed expiry on / after it is used)", key="pp_sc_exp")
+    minp = w_num("Min probability (%)", "pp_sc_minp", 90.0, box=b[1], min_value=1.0, max_value=100.0, step=1.0, format="%.1f")
+    measure = b[2].selectbox("Probability of", ["Touching the premium target before expiry", "Premium at the target at expiry"], key="pp_sc_meas")
+    rise = b[3].selectbox("Premium should", ["rise (blast)", "fall"], key="pp_sc_dir").startswith("rise")
+    c = st.columns(4)
+    mode = c[0].selectbox("Movement expected as", ["Absolute points (₹)", "Percent of premium (%)", "N × premium"], key="pp_sc_mode")
+    mk = {"Absolute points (₹)": "abs", "Percent of premium (%)": "pct", "N × premium": "mult"}[mode]
+    dflt = {"abs": 5.0, "pct": 50.0, "mult": 2.0}[mk]
+    amt = w_num({"abs": "Amount (₹ points)", "pct": "Amount (%)", "mult": "N (×)"}[mk], f"pp_sc_amt_{mk}", dflt, box=c[1], min_value=0.01, step=1.0, format="%.2f")
+    n = int(w_num("Strikes above AND below spot", "pp_sc_n", 10, box=c[2], min_value=1, max_value=60))
+    sides = c[3].multiselect("Option type", ["CE", "PE"], default=["CE", "PE"], key="pp_sc_sides")
+    d = st.columns(4)
+    one = d[0].checkbox("Scan one strike only", value=False, key="pp_sc_one")
+    strike = w_num("Strike price", "pp_sc_strike", 0.0, box=d[1], min_value=0.0, step=50.0, format="%.2f", disabled=not one)
+    own_spot = d[2].checkbox("Use my own spot (single underlying only)", value=False, key="pp_sc_ospot")
+    spot_in = w_num("Spot price", "pp_sc_spot", 0.0, box=d[3], min_value=0.0, format="%.2f", disabled=not own_spot)
+    e = st.columns(3)
+    ivsrc = e[0].selectbox("IV used for the underlying's move", ["ATM IV from the Dhan chain", "India VIX", "My IV %"], key="pp_sc_ivsrc")
+    vix_def = (op_market("^NSEI")[1].get("last") or 14.0)
+    vix = w_num("India VIX", "pp_sc_vix", round(float(vix_def), 2), box=e[1], min_value=0.0, format="%.2f", disabled=not ivsrc.startswith("India"))
+    ivm = w_num("My IV %", "pp_sc_iv", round(float(vix_def), 2), box=e[2], min_value=0.0, format="%.2f", disabled=not ivsrc.startswith("My"))
+    syms, notes = [], []
+    for u in sel:
+        if u in OP_SC_IDX:
+            syms.append(OP_SC_IDX[u])
+        else:
+            lst, nt = scv_universe(u.split(" stocks")[0], [], True)
+            syms += lst
+            notes += nt
+    for t_ in [x.strip() for x in custom.split(",") if x.strip()]:
+        r_ = resolve_sym(t_)
+        if r_:
+            syms.append(r_)
+    syms = list(dict.fromkeys(syms))
+    total = len(syms)
+    syms = syms[:cap]
+    for nt in notes:
+        st.caption(f"ℹ️ {nt}")
+    st.caption(f"{len(syms)} of {total} underlyings will be scanned · about {len(syms) * 3.1:.0f} s (one chain request every 3 s). "
+               "Probabilities use the model settings above (distribution, drift, time convention); premiums / IV are the live Dhan values.")
+    if one and not strike:
+        st.info("Enter the strike price (or untick 'Scan one strike only' to scan the strikes around spot).")
+    go_ = st.button("🔍 Scan strikes", type="primary", key="pp_sc_go", disabled=not (ready and syms and sides and not (one and not strike)))
+    if go_:
+        S = dict(spot=float(spot_in) if own_spot else 0.0, basis=basis, one=bool(one), strike=float(strike), n=n, ivsrc={"ATM": "atm", "Ind": "vix", "My ": "own"}[ivsrc[:3]],
+                 vix=float(vix), iv=float(ivm), ce="CE" in sides, pe="PE" in sides, mode=mk, amt=float(amt), rise=rise, model=model, drift=drift,
+                 measure="touch" if measure.startswith("Touching") else "expiry")
+        rows, errs, info = op_scan_run(creds, syms, exp_date, S)
+        st.session_state["pp_scan"] = {"rows": rows, "errs": errs, "info": info, "minp": float(minp), "ts": datetime.now().strftime("%H:%M:%S"), "n": len(syms),
+                                       "desc": f"{'rise' if rise else 'fall'} {amt:g}{' ₹' if mk == 'abs' else ' %' if mk == 'pct' else '×'}", "measure": measure}
+    R = st.session_state.get("pp_scan")
+    if not R:
+        return
+    df = pd.DataFrame(R["rows"])
+    for t_ in R["errs"]:
+        st.caption(f"⚠ {t_}")
+    for t_ in R["info"]:
+        st.caption(f"ℹ️ {t_}")
+    if df.empty:
+        st.info("No priced strikes came back (zero premiums, filtered type, or errors above).")
+        return
+    hit = df[df["Probability %"].fillna(-1) >= minp].sort_values(["Probability %", "Premium (LTP) ₹"], ascending=False)
+    m = st.columns(4)
+    m[0].metric("Underlyings scanned", R["n"])
+    m[1].metric("Strikes evaluated", len(df))
+    m[2].metric(f"Probability ≥ {minp:g}%", len(hit))
+    m[3].metric("CE / PE matches", f"{int((hit['Type'] == 'CE').sum())} / {int((hit['Type'] == 'PE').sum())}")
+    st.markdown(f"**Premium to {R['desc']} - {R['measure'].lower()} - at least {minp:g}%** · scanned {R['ts']} IST")
+    cols = ["Symbol", "Type", "Strike", "Expiry", "Spot", "Premium (LTP) ₹", "IV %", "Target premium ₹", "Move ₹", "Move %", "Target ×", "Underlying level needed",
+            "Underlying move (pts)", "σ away", "P(touch before expiry) %", "P(at expiry) %", "Probability %", "Times in 10", "OI", "Volume", "Delta"]
+    if len(hit):
+        st.dataframe(bold_cols(hit[cols].reset_index(drop=True), ["Probability %"]), hide_index=True, **STRETCH)
+        downloads(hit[cols], "option_strike_scanner", "pp_sc_dl")
+    else:
+        b_ = df.sort_values("Probability %", ascending=False).iloc[0]
+        st.info(f"No strike reaches {minp:g}%. Highest: {b_['Symbol']} {b_['Type']} {b_['Strike']:g} at {b_['Probability %']}%. Lower the minimum probability or the expected move.")
+    with st.expander(f"All {len(df)} strikes evaluated"):
+        st.dataframe(bold_cols(df[cols].sort_values("Probability %", ascending=False).reset_index(drop=True), ["Probability %"]), hide_index=True, **STRETCH)
+    st.caption("Touch probability ≈ 2 × the chance the underlying finishes beyond the level the premium needs (zero drift, constant IV, today's time value) - optimistic for "
+               "moves that take days. Live premiums can be illiquid or stale; a high probability for a tiny move is not a trade by itself. Not investment advice.")
+
+
 def tab_optprob(cfg):
     st.subheader("🎲 Option premium probability")
     st.caption("How likely is an option to reach the premium you are aiming for? Method: India VIX (annualised) → σ for the days left → "
@@ -8776,6 +8977,7 @@ def tab_optprob(cfg):
             k_ = round(spot * (1 + (1 if is_c_ else -1) * sig) / stp) * stp
             up_["strikes"][nm_] = (float(k_), round(max(op_expected_payoff(spot, k_, max(sig, 1e-9), "Lognormal", is_c_, 0.0), 0.05), 2))
     op_setup_finder(model, drift, basis, up_, mult if mode == "Multiple of premium" else (tgt / prem if prem else 10.0))
+    op_scan_ui(cfg, model, drift, basis)
     st.caption("Zero-drift, constant-volatility approximation with no transaction costs - an educational estimate, not a market forecast. "
                "VIX is implied (not guaranteed) volatility, real returns have fat tails, and the premium at a given strike also depends on skew, rates and "
                "supply / demand. Not investment advice.")
