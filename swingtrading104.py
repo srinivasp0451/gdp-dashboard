@@ -11970,6 +11970,584 @@ def tab_oichain(cfg):
 
 
 
+# ----------------------------------------------------------------------------
+# Price vs open interest tab: price / OI / change in OI / volume with a status label, unusual-activity flags and a plain-English read
+# ----------------------------------------------------------------------------
+POI_COL = {"Aggressive buying": "#00e676", "Long build-up": "#2ebd85", "Short covering": "#ffd400", "Long unwinding": "#ff9f43",
+           "Short build-up": "#f6465d", "Aggressive selling": "#ff1744", "Choppy market": "#9aa4b2", "Other / no clear status": "#5b6578"}
+POI_INFO = {   # status -> (who is dominating, action, explanation)
+    "Aggressive buying": ("Buyers", "BUY (with a stop)", "Price is rising fast on a volume surge while open interest also rises - new long positions are being opened aggressively."),
+    "Long build-up": ("Buyers", "BUY / hold longs", "Price is rising and open interest is rising - fresh money is going long, so the rise is backed by new positions."),
+    "Short covering": ("Buyers - but only shorts closing", "HOLD - don't chase", "Price is rising while open interest FALLS - the rise comes from shorts buying back, not from new buyers. Such rallies often fade once the covering is done."),
+    "Long unwinding": ("Sellers - longs exiting", "AVOID LONGS / reduce", "Price is falling while open interest falls - existing longs are giving up. It is weakness, but not yet aggressive new shorting."),
+    "Short build-up": ("Sellers", "SELL / short bias", "Price is falling while open interest rises - new short positions are being added, so the fall is backed by fresh selling."),
+    "Aggressive selling": ("Sellers", "SELL (with a stop)", "Price is falling fast on a volume surge while open interest rises - shorts are being opened aggressively."),
+    "Choppy market": ("Neither side", "HOLD / stay out", "Price is going nowhere relative to its travel - buyers and sellers are cancelling each other out. Trend strategies get whipsawed here."),
+    "Other / no clear status": ("Unclear", "HOLD", "Price or open interest is flat over the look-back, so none of the classic patterns applies."),
+}
+
+
+def poi_load(cfg, sym, tf, days):
+    """Futures candles with open interest. A ratio / difference ticker combines the legs: price = ratio (difference), OI = relative OI (A / B or A - B)."""
+    if is_pair(sym):
+        a, op, b = split_pair(sym)
+        da, ma = scv_load(cfg, a, tf, days)
+        db, mb = scv_load(cfg, b, tf, days)
+        if da is None or db is None:
+            return None, ma or mb
+        j = da.join(db, lsuffix="_a", rsuffix="_b", how="inner")
+        if not len(j):
+            return None, "the two legs have no common candles"
+        f = (lambda p, q: p / q) if op == "/" else (lambda p, q: p - q)
+        d = pd.DataFrame({k: f(j[f"{k}_a"], j[f"{k}_b"]) for k in ("open", "high", "low", "close", "oi")})
+        d["high"], d["low"] = d[["open", "high", "low", "close"]].max(axis=1), d[["open", "high", "low", "close"]].min(axis=1)
+        d["volume"] = j["volume_a"]
+        return d, None
+    return scv_load(cfg, sym, tf, days)
+
+
+def poi_status(d, n, vx, atrx):
+    """Per-bar status over the last n bars: the four classic price / OI reads, upgraded to Aggressive buying / selling when the move is
+    big (≥ atrx × average range) on volume ≥ vx × average, and Choppy when price travels a lot but gets nowhere (efficiency ratio < 0.25)."""
+    c, oi, v = d["close"], d["oi"], d["volume"]
+    dp, do = c - c.shift(n), oi - oi.shift(n)
+    rng = (d["high"] - d["low"]).rolling(14, min_periods=5).mean()
+    vavg = v.rolling(20, min_periods=5).mean().shift(1)
+    m = max(3 * n, 6)
+    er = (c - c.shift(m)).abs() / c.diff().abs().rolling(m).sum().replace(0, np.nan)
+    base = np.where(dp > 0, np.where(do < 0, "Short covering", np.where(do > 0, "Long build-up", "")),
+                    np.where(dp < 0, np.where(do > 0, "Short build-up", np.where(do < 0, "Long unwinding", "")), ""))
+    strong = ((dp.abs() >= atrx * rng) & (v >= vx * vavg)).to_numpy()
+    st_ = np.where((base == "Long build-up") & strong, "Aggressive buying", np.where((base == "Short build-up") & strong, "Aggressive selling", base))
+    chop = ((er < 0.25) & (dp.abs() < 0.75 * rng)).to_numpy() & ~strong
+    st_ = np.where(chop, "Choppy market", st_)
+    st_ = np.where(st_ == "", "Other / no clear status", st_)
+    st_ = np.where(dp.isna() | do.isna() | rng.isna(), "", st_)
+    return pd.Series(st_, index=d.index)
+
+
+POI_ITEMS = ["Price", "Volume", "Open interest", "Change in OI"]
+POI_DEF = {"z": {"Price": 2.0, "Volume": 2.0, "Open interest": 2.0, "Change in OI": 2.0},
+           "pct": {"Price": 0.5, "Volume": 100.0, "Open interest": 1.0, "Change in OI": 0.3},
+           "abs": {"Price": 0.0, "Volume": 0.0, "Open interest": 0.0, "Change in OI": 0.0}}
+
+
+def poi_metrics(d, n, win=50):
+    c, v, oi = d["close"], d["volume"], d["oi"]
+    M = pd.DataFrame(index=d.index)
+    M["Price|abs"] = c.diff()
+    M["Price|pct"] = c.pct_change() * 100
+    M["Volume|abs"] = v
+    M["Volume|pct"] = (v / v.rolling(win, min_periods=10).mean().shift(1) - 1) * 100
+    M["Open interest|abs"] = oi - oi.shift(n)
+    M["Open interest|pct"] = (oi / oi.shift(n) - 1) * 100
+    M["Change in OI|abs"] = oi.diff()
+    M["Change in OI|pct"] = oi.diff() / oi.shift(1) * 100
+    Z = pd.DataFrame(index=d.index)
+    for it, col in (("Price", "Price|pct"), ("Volume", "Volume|abs"), ("Open interest", "Open interest|pct"), ("Change in OI", "Change in OI|abs")):
+        s = M[col]
+        Z[it] = (s - s.rolling(win, min_periods=10).mean().shift(1)) / s.rolling(win, min_periods=10).std().shift(1).replace(0, np.nan)
+    return M, Z
+
+
+def poi_flags(M, Z, mode, thr):
+    F = pd.DataFrame(index=M.index)
+    for it in POI_ITEMS:
+        t = float(thr.get(it, 0) or 0)
+        if t <= 0:
+            F[it] = False
+        elif mode == "z":
+            F[it] = Z[it].abs() >= t
+        elif mode == "pct":
+            F[it] = (M[f"{it}|pct"] >= t) if it == "Volume" else (M[f"{it}|pct"].abs() >= t)
+        else:
+            F[it] = M[f"{it}|abs"].abs() >= t
+    return F.fillna(False)
+
+
+def poi_figure(d, title, kind, o, status, F, sym, tf):
+    """kind 1: price + OI + change in OI (+ volume below).  kind 2: price + change in OI (+ volume below).  One shared time axis."""
+    x = d.index.tz_convert(IST).tz_localize(None) if d.index.tz is not None else d.index
+    use_oi = kind == 1 and o["show_oi"]
+    use_doi = o["show_doi"]
+    fig = go.Figure()
+    ps = o["price"]
+    if ps == "Candlestick":
+        fig.add_trace(go.Candlestick(x=x, open=d["open"], high=d["high"], low=d["low"], close=d["close"], name="Price", yaxis="y", whiskerwidth=0.6,
+                                     increasing=dict(line=dict(color="#2ebd85", width=1), fillcolor="#2ebd85"), decreasing=dict(line=dict(color="#f6465d", width=1), fillcolor="#f6465d")))
+    elif ps == "OHLC":
+        fig.add_trace(go.Ohlc(x=x, open=d["open"], high=d["high"], low=d["low"], close=d["close"], name="Price", yaxis="y"))
+    elif ps == "Area":
+        fig.add_trace(go.Scatter(x=x, y=d["close"], name="Price", yaxis="y", line=dict(color="#e8eef8", width=2), fill="tozeroy", fillcolor="rgba(232,238,248,0.08)"))
+    else:
+        fig.add_trace(go.Scatter(x=x, y=d["close"], name="Price", yaxis="y", line=dict(color="#e8eef8", width=2)))
+
+    def series(y, name, style, col, axis, pos_neg=False):
+        if style == "Bar":
+            colr = np.where(y.fillna(0) >= 0, "#26a69a", "#ef5350") if pos_neg else col
+            fig.add_trace(go.Bar(x=x, y=y, name=name, yaxis=axis, marker_color=colr, marker_line_width=0, opacity=0.6))
+        elif style == "Area":
+            fig.add_trace(go.Scatter(x=x, y=y, name=name, yaxis=axis, line=dict(color=col, width=1.6), fill="tozeroy",
+                                     fillcolor={"#4fc3f7": "rgba(79,195,247,0.15)", "#ffb74d": "rgba(255,183,77,0.18)", "#a0aabe": "rgba(160,170,190,0.18)"}.get(col, "rgba(150,150,150,0.15)")))
+        else:
+            fig.add_trace(go.Scatter(x=x, y=y, name=name, yaxis=axis, line=dict(color=col, width=1.8)))
+    if use_oi:
+        series(d["oi"], "Open interest", o["oi"], "#4fc3f7", "y2")
+    if use_doi:
+        series(d["doi"], "Change in OI", o["doi"], "#ffb74d", "y3", pos_neg=True)
+    series(d["volume"], "Volume", o["vol"], "#a0aabe", "y4")
+    if o["marks"]:
+        fl = F.reindex(d.index).fillna(False)
+        anyf = fl.any(axis=1).to_numpy()
+        if anyf.any():
+            txt = [", ".join(c_ for c_ in POI_ITEMS if fl.iloc[i][c_]) for i in np.flatnonzero(anyf)]
+            fig.add_trace(go.Scatter(x=x[anyf], y=d["close"].to_numpy()[anyf], mode="markers", name="Unusual activity", yaxis="y", text=txt,
+                                     marker=dict(symbol="star", size=11, color="#ffd400", line=dict(color="#000", width=0.5)), hovertemplate="Unusual: %{text}<extra></extra>"))
+    top = 0.93 if o["strip"] else 1.0
+    if o["strip"]:
+        for nm, col in POI_COL.items():
+            m_ = (status == nm).to_numpy()
+            if m_.any():
+                fig.add_trace(go.Bar(x=x[m_], y=np.ones(int(m_.sum())), name=nm, yaxis="y5", marker_color=col, marker_line_width=0, hovertemplate=nm + "<extra></extra>"))
+    L = dict(template="plotly_dark", paper_bgcolor="#0e1117", plot_bgcolor="#0e1117", height=o["height"], margin=dict(l=10, r=10, t=70, b=10), hovermode="x unified",
+             title=dict(text=title, x=0.01), legend=dict(orientation="h", y=1.06, x=0), bargap=0.05, barmode="overlay",
+             xaxis=dict(domain=[0, 0.90 if (use_oi and use_doi) else 0.95], anchor="y4", rangeslider=dict(visible=False), gridcolor="rgba(255,255,255,0.05)", rangebreaks=scv_breaks(x, sym, tf)),
+             yaxis=dict(domain=[0.27, top], anchor="x", side="left", title="Price", gridcolor="rgba(255,255,255,0.06)"),
+             yaxis4=dict(domain=[0, 0.22], anchor="x", title="Volume", gridcolor="rgba(255,255,255,0.05)"))
+    if use_oi:
+        L["yaxis2"] = dict(overlaying="y", side="right", anchor="x", showgrid=False, title=dict(text="Open interest", font=dict(color="#4fc3f7")), tickfont=dict(color="#4fc3f7"))
+    if use_doi:
+        m = float(np.nanmax(np.abs(d["doi"].to_numpy(float)))) if d["doi"].notna().any() else 1.0
+        m = m or 1.0
+        L["yaxis3"] = dict(overlaying="y", side="right", anchor="free" if use_oi else "x", position=0.97 if use_oi else None, showgrid=False, range=[-m * 1.1, m * 4.5],
+                           title=dict(text="Change in OI", font=dict(color="#ffb74d")), tickfont=dict(color="#ffb74d"))
+        if not use_oi:
+            L["yaxis3"].pop("position")
+    if o["strip"]:
+        L["yaxis5"] = dict(domain=[0.94, 1.0], anchor="x", visible=False, range=[0, 1])
+    fig.update_layout(**L)
+    return brighten(fig)
+
+
+def poi_pies(d, status):
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=1, cols=2, specs=[[{"type": "domain"}, {"type": "domain"}]], subplot_titles=("Status mix (share of candles)", "Volume: up candles vs down candles"))
+    vc = status[status != ""].value_counts()
+    fig.add_trace(go.Pie(labels=list(vc.index), values=list(vc.values), marker=dict(colors=[POI_COL.get(k, "#888") for k in vc.index]), hole=0.45, textinfo="label+percent"), row=1, col=1)
+    up = float(d.loc[d["close"] >= d["open"], "volume"].sum())
+    dn = float(d.loc[d["close"] < d["open"], "volume"].sum())
+    fig.add_trace(go.Pie(labels=["Up-candle volume", "Down-candle volume"], values=[up, dn], marker=dict(colors=["#2ebd85", "#f6465d"]), hole=0.45, textinfo="label+percent"), row=1, col=2)
+    fig.update_layout(template="plotly_dark", paper_bgcolor="#0e1117", height=330, margin=dict(l=10, r=10, t=50, b=10), showlegend=False)
+    return fig
+
+
+def poi_summary(d, n, status, M, F, sym):
+    now = str(status.iloc[-1])
+    who, act, why = POI_INFO.get(now, POI_INFO["Other / no clear status"])
+    c, oi, v = d["close"], d["oi"], d["volume"]
+    dp, do = float(c.iloc[-1] - c.iloc[-1 - n]), float(oi.iloc[-1] - oi.iloc[-1 - n])
+    dpp, dop = dp / float(c.iloc[-1 - n]) * 100, do / float(oi.iloc[-1 - n]) * 100 if float(oi.iloc[-1 - n]) else float("nan")
+    vavg = float(v.rolling(20, min_periods=5).mean().shift(1).iloc[-1])
+    vx = float(v.iloc[-1]) / vavg if vavg else float("nan")
+    run = 1
+    for s_ in status.iloc[-2::-1]:
+        if s_ == now:
+            run += 1
+        else:
+            break
+    lo20, hi20 = float(d["low"].iloc[-20:].min()), float(d["high"].iloc[-20:].max())
+    cnt = status[status != ""].iloc[-30:].value_counts()
+    bull = cnt.get("Aggressive buying", 0) + cnt.get("Long build-up", 0) + cnt.get("Short covering", 0)
+    bear = cnt.get("Aggressive selling", 0) + cnt.get("Short build-up", 0) + cnt.get("Long unwinding", 0)
+    L = [f"**Right now: {now}** - dominated by **{who}**. Suggested stance: **{act}**.", f"- {why}",
+         f"- Over the last {n} candles price moved **{dp:+,.2f} ({dpp:+.2f}%)**, open interest **{do:+,.0f} ({dop:+.2f}%)**, and the latest candle's volume is "
+         f"**{vx:.1f}×** its 20-candle average." + (f" This status has held for **{run}** candle{'s' if run > 1 else ''}." if run > 1 else " It has just appeared (1 candle) - wait for confirmation.")]
+    if bull + bear:
+        L.append(f"- Last 30 candles: **{bull}** bullish reads (aggressive buying / long build-up / short covering) vs **{bear}** bearish reads (aggressive selling / short build-up / long unwinding) → "
+                 + ("**buyers have the upper hand**." if bull > 1.5 * bear else "**sellers have the upper hand**." if bear > 1.5 * bull else "**no clear winner - balanced / choppy**."))
+    fl = F.iloc[-3:].any()
+    hot = [i_ for i_ in POI_ITEMS if fl.get(i_, False)]
+    if hot:
+        L.append(f"- ⚠ Unusual activity in the last 3 candles: **{', '.join(hot)}** - moves are larger than normal, so expect faster swings.")
+    if now in ("Aggressive buying", "Long build-up", "Short covering"):
+        L.append(f"- Reference levels: recent 20-candle low **{lo20:,.2f}** (a close below it breaks the bullish read), high **{hi20:,.2f}**.")
+    elif now in ("Aggressive selling", "Short build-up", "Long unwinding"):
+        L.append(f"- Reference levels: recent 20-candle high **{hi20:,.2f}** (a close above it breaks the bearish read), low **{lo20:,.2f}**.")
+    if now == "Short covering":
+        L.append("- Trap risk: if open interest starts RISING again with price still up, it turns into a long build-up (stronger); if price stalls while OI keeps falling the rally is likely over.")
+    L.append("_Futures price / volume / OI from Dhan. A rule-based read of recent candles - not a forecast or investment advice._")
+    return L
+
+
+POI_LEAN = {("CE", "Aggressive buying"): 2, ("CE", "Long build-up"): 2, ("CE", "Short covering"): 1, ("CE", "Long unwinding"): -1, ("CE", "Short build-up"): -2,
+            ("CE", "Aggressive selling"): -2, ("PE", "Aggressive buying"): -2, ("PE", "Long build-up"): -2, ("PE", "Short covering"): -1, ("PE", "Long unwinding"): 1,
+            ("PE", "Short build-up"): 2, ("PE", "Aggressive selling"): 2}
+POI_OPT_TXT = {
+    ("CE", "Aggressive buying"): "call buyers are piling in fast (premium ↑, OI ↑, big volume) - strongly bullish",
+    ("CE", "Long build-up"): "call buyers are adding positions (premium ↑, OI ↑) - bullish",
+    ("CE", "Short covering"): "call writers are buying back (premium ↑, OI ↓) - resistance is weakening, bullish",
+    ("CE", "Long unwinding"): "call buyers are exiting (premium ↓, OI ↓) - bullish momentum fading",
+    ("CE", "Short build-up"): "call writers are adding (premium ↓, OI ↑) - resistance building, bearish / capped",
+    ("CE", "Aggressive selling"): "call writing is aggressive (premium ↓, OI ↑, big volume) - strong resistance, bearish",
+    ("PE", "Aggressive buying"): "put buyers are piling in fast (premium ↑, OI ↑, big volume) - strongly bearish / heavy hedging",
+    ("PE", "Long build-up"): "put buyers are adding positions (premium ↑, OI ↑) - bearish or hedging",
+    ("PE", "Short covering"): "put writers are buying back (premium ↑, OI ↓) - support is weakening, bearish",
+    ("PE", "Long unwinding"): "put buyers are exiting (premium ↓, OI ↓) - bearish pressure easing",
+    ("PE", "Short build-up"): "put writers are adding (premium ↓, OI ↑) - support building, bullish",
+    ("PE", "Aggressive selling"): "put writing is aggressive (premium ↓, OI ↑, big volume) - strong support, bullish",
+}
+
+
+def dhan_contract_series(secid, seg, instr, tf, days, creds):
+    """Candles (+ open interest) of ONE option contract by security id -> (df[open..volume, oi], msg)."""
+    try:
+        base = BASE_TF.get(tf, tf)
+        th, now = get_throttle(), datetime.now()
+        common = {"securityId": str(secid), "exchangeSegment": seg, "instrument": instr, "oi": True}
+        frames = []
+        if base == "1d":
+            th.wait()
+            r = requests.post(f"{DHAN_API}/charts/historical", json={**common, "expiryCode": 0, "fromDate": (now - timedelta(days=int(days) + 5)).strftime("%Y-%m-%d"),
+                                                                   "toDate": (now + timedelta(days=1)).strftime("%Y-%m-%d")}, headers=_hdr(creds), timeout=30)
+            frames.append(r.json())
+        else:
+            iv = {"1m": "1", "5m": "5", "15m": "15", "60m": "60"}[base]
+            end, total = now, min(int(days), 80)
+            while total > 0:
+                chunk = min(30, total)
+                th.wait()
+                r = requests.post(f"{DHAN_API}/charts/intraday", json={**common, "interval": iv, "fromDate": (end - timedelta(days=chunk)).strftime("%Y-%m-%d %H:%M:%S"),
+                                                                      "toDate": end.strftime("%Y-%m-%d %H:%M:%S")}, headers=_hdr(creds), timeout=30)
+                frames.append(r.json())
+                end, total = end - timedelta(days=chunk), total - chunk
+        dfs = []
+        for js in frames:
+            if isinstance(js, dict) and js.get("timestamp"):
+                d = pd.DataFrame({k: js[k] for k in ("open", "high", "low", "close", "volume")})
+                d["oi"] = js.get("open_interest", [np.nan] * len(d))
+                d.index = pd.to_datetime(js["timestamp"], unit="s", utc=True)
+                dfs.append(d)
+        if not dfs:
+            return None, f"Dhan returned no candles for contract {secid} ({str(frames[0])[:110]})"
+        out = pd.concat(dfs).sort_index()
+        return out[~out.index.duplicated()], None
+    except Exception as e:  # noqa
+        return None, f"Dhan option-candle error {str(e)[:100]}"
+
+
+def poi_opt_get(creds, secid, seg, instr, tf, days, force=False):
+    cache = st.session_state.setdefault("poi_ocache", {})
+    k = (secid, tf, int(days))
+    if force or k not in cache:
+        with st.spinner(f"Fetching option contract {secid} candles with open interest from Dhan…"):
+            cache[k] = dhan_contract_series(secid, seg, instr, tf, int(days), creds) + (datetime.now().strftime("%H:%M:%S"),)
+    return cache[k]
+
+
+def poi_leg_prep(d, n, vx, atrx, mk, thr):
+    d = d.copy()
+    d["doi"] = d["oi"].diff()
+    status = poi_status(d, n, vx, atrx)
+    M, Z = poi_metrics(d, n)
+    return d, status, M, Z, poi_flags(M, Z, mk, thr)
+
+
+def poi_opt_summary(legs, n, spot):
+    """legs: {"CE": (d, status, F, k), "PE": (...)} -> markdown lines in plain English with the combined view of the underlying."""
+    L, lean = [], 0
+    oi_now, oi_chg = {}, {}
+    for side in ("CE", "PE"):
+        d, status, F, k = legs[side]
+        now = str(status.iloc[-1]) or "Other / no clear status"
+        lv = POI_LEAN.get((side, now), 0)
+        lean += lv
+        c, oi, v = d["close"], d["oi"], d["volume"]
+        dp, do = float(c.iloc[-1] - c.iloc[-1 - n]), float(oi.iloc[-1] - oi.iloc[-1 - n])
+        dpp = dp / float(c.iloc[-1 - n]) * 100 if float(c.iloc[-1 - n]) else float("nan")
+        dop = do / float(oi.iloc[-1 - n]) * 100 if float(oi.iloc[-1 - n]) else float("nan")
+        vavg = float(v.rolling(20, min_periods=5).mean().shift(1).iloc[-1])
+        vx = float(v.iloc[-1]) / vavg if vavg else float("nan")
+        oi_now[side], oi_chg[side] = float(oi.iloc[-1]), do
+        txt = POI_OPT_TXT.get((side, now), "no clear option positioning (flat premium / OI or choppy)")
+        L.append(f"- **{side} {k:g} - {now}:** {txt}. Over {n} candles premium **{dp:+,.2f} ({dpp:+.1f}%)**, OI **{do:+,.0f} ({dop:+.1f}%)**, latest volume **{vx:.1f}×** average.")
+        hot = [i_ for i_ in POI_ITEMS if F.iloc[-3:][i_].any()]
+        if hot:
+            L.append(f"  - ⚠ Unusual in the last 3 candles: **{', '.join(hot)}**.")
+    if lean >= 3:
+        head, who, act = "Strongly bullish", "Buyers of the underlying", "BUY / hold longs (use a stop)"
+    elif lean >= 1:
+        head, who, act = "Mildly bullish", "Buyers have a slight edge", "HOLD longs / buy dips - wait for confirmation"
+    elif lean <= -3:
+        head, who, act = "Strongly bearish", "Sellers of the underlying", "SELL / short bias (use a stop)"
+    elif lean <= -1:
+        head, who, act = "Mildly bearish", "Sellers have a slight edge", "AVOID longs / reduce - wait for confirmation"
+    else:
+        sc = [POI_LEAN.get((s_, str(legs[s_][1].iloc[-1])), 0) for s_ in ("CE", "PE")]
+        if sc[0] * sc[1] < 0:
+            head, who, act = "Conflicting signals", "Nobody - call and put sides disagree", "HOLD / stay out"
+        else:
+            head, who, act = "No clear edge", "Neither side - choppy / quiet", "HOLD / stay out"
+    ratio = oi_now["PE"] / oi_now["CE"] if oi_now["CE"] else float("nan")
+    out = [f"**Combined read of the underlying (spot ≈ {spot:,.2f}): {head}** - dominated by **{who}**. Suggested stance: **{act}**."] + L
+    out.append(f"- OI of the two strikes: PE **{oi_now['PE']:,.0f}** vs CE **{oi_now['CE']:,.0f}** (PE÷CE = **{ratio:.2f}**); change over {n} candles: PE **{oi_chg['PE']:+,.0f}**, CE **{oi_chg['CE']:+,.0f}**.")
+    out.append("_Option premiums also move with the underlying, IV and time decay, so this reads positioning from OI + premium + volume together. Rule-based, not a forecast or investment advice._")
+    return out
+
+
+def poi_opt_render(cfg, sym, ctx, tf, days, n, vx, atrx, nbar, o, mk, thr, force):
+    creds = cfg["creds"]
+    legs, fails = {}, []
+    for side in ("CE", "PE"):
+        secid, k = ctx[side]
+        df, msg, ts = poi_opt_get(creds, secid, ctx["seg"], ctx["instr"], tf, days, force)
+        if df is None or df["oi"].isna().all() or len(df) < max(3 * n, 20) + 2:
+            fails.append(f"{side} {k:g}: {msg or 'not enough candles / no open interest for this contract'}")
+            continue
+        d, status, M, Z, F = poi_leg_prep(df, n, vx, atrx, mk, thr)
+        legs[side] = (d, status, F, k, M, Z, ts)
+    for f_ in fails:
+        st.warning(f_)
+    if len(legs) < 2:
+        st.info("Both contracts are needed for the combined read. Try a longer period, a more liquid strike, or a different timeframe.")
+        return
+    st.markdown("<div style='font-size:1.05rem;margin:2px 0 6px'>Expiry <b>%s</b> · %s · data %s</div>" % (ctx["expiry"], sym, legs["CE"][6]), unsafe_allow_html=True)
+    cols = st.columns(2)
+    for c_, side in zip(cols, ("CE", "PE")):
+        d, status, F, k, M, Z, ts = legs[side]
+        now = str(status.iloc[-1]) or "Other / no clear status"
+        col = POI_COL.get(now, "#555")
+        c_.markdown(f"<div style='padding:8px 14px;border-radius:10px;background:{col}22;border:2px solid {col};font-size:1.25rem;font-weight:700;color:{col}'>"
+                    f"{side} {k:g} · STATUS: {now.upper()}</div>", unsafe_allow_html=True)
+    for side in ("CE", "PE"):
+        d, status, F, k, M, Z, ts = legs[side]
+        w = d.iloc[-nbar:]
+        plot(poi_figure(w, f"{side} {k:g} ({ctx['expiry']}): premium vs open interest vs change in OI, volume below", 1, o, status.reindex(w.index), F.reindex(w.index), sym, tf),
+             f"poi_opt_{side}", export=False)
+    if o["pies"]:
+        pc = st.columns(2)
+        for c_, side in zip(pc, ("CE", "PE")):
+            d, status = legs[side][0], legs[side][1]
+            c_.plotly_chart(poi_pies(d.iloc[-nbar:], status.reindex(d.iloc[-nbar:].index)), key=f"poi_pie_{side}", **STRETCH)
+    st.markdown("##### Unusual activity")
+    ev = []
+    for side in ("CE", "PE"):
+        d, status, F, k, M, Z, ts = legs[side]
+        t_ = st.columns(4)
+        lm, lf = M.iloc[-1], F.iloc[-1]
+        for i_, it in enumerate(POI_ITEMS):
+            pc_, ab = lm[f"{it}|pct"], lm[f"{it}|abs"]
+            t_[i_].metric(("🔥 " if lf[it] else "") + f"{side} {it}" + (" (n-candle)" if it == "Open interest" else ""), f"{ab:+,.2f}" if it == "Price" else f"{ab:,.0f}",
+                          f"{pc_:+.2f}%" if np.isfinite(pc_) else None, delta_color="off")
+        for ts_ in F.index[-80:][::-1]:
+            for it in POI_ITEMS:
+                if F.at[ts_, it]:
+                    ev.append({"Leg": f"{side} {k:g}", "Time (IST)": fmt_ts(ts_), "What": it, "Value": float(M.at[ts_, f"{it}|abs"]), "Percent": float(M.at[ts_, f"{it}|pct"]),
+                               "σ vs normal": float(Z.at[ts_, it]) if np.isfinite(Z.at[ts_, it]) else None, "Status then": str(status.at[ts_])})
+    if ev:
+        st.dataframe(pd.DataFrame(ev).sort_values("Time (IST)", ascending=False).round(2), hide_index=True, **STRETCH)
+    else:
+        st.caption("Nothing unusual in the last 80 candles at the chosen thresholds.")
+    st.markdown("##### What the charts are saying")
+    for ln in poi_opt_summary({s_: (legs[s_][0], legs[s_][1], legs[s_][2], legs[s_][3]) for s_ in legs}, n, ctx["spot"]):
+        st.markdown(ln)
+    comb = pd.concat([legs[s_][0].assign(leg=s_, status=legs[s_][1]) for s_ in ("CE", "PE")])
+    downloads(comb, f"price_vs_oi_options_{slug(sym)}", "poi_odl")
+
+
+def poi_get(cfg, sym, tf, days, force=False):
+    cache = st.session_state.setdefault("poi_cache", {})
+    k = (sym, tf, int(days))
+    if force or k not in cache:
+        with st.spinner(f"Fetching {sym} futures candles with open interest from Dhan (0.3 s throttled)…"):
+            cache[k] = poi_load(cfg, sym, tf, int(days)) + (datetime.now().strftime("%H:%M:%S"),)
+    return cache[k]
+
+
+def tab_poi(cfg):
+    st.subheader("📈 Price vs open interest - price, OI, change in OI and volume together")
+    st.caption("Compare how **price, open interest, change in OI and volume** move together, with a status label (short covering / short build-up / long unwinding / long build-up / "
+               "aggressive buying or selling / choppy), unusual-activity flags and a plain-English read. Open interest comes from the near-month **futures** via Dhan, so the "
+               "charts appear only after you add your Dhan client id / token in the sidebar (tick 'Use Dhan data'). Indian indices / F&O stocks only. "
+               "Choose **Options** to get one chart for a CE strike and one for a PE strike of a chosen expiry, plus a combined read of the underlying.")
+    creds = cfg["creds"]
+    ready = bool(creds.get("client_id") and creds.get("token"))
+    uni = st.selectbox("Universe", ["Ticker (dropdown / custom / ratio)", "All F&O stocks"] + list(SCV_INDEX_FILES), key="poi_uni",
+                       help="Index universes (Nifty 50 / 100 / 200 / 500 …) list their stocks - pick one to chart it, or scan the whole list for its status.")
+    syms, fno = [], True
+    if uni.startswith("Ticker"):
+        sym, _lab = ticker_single("poi")
+        if is_pair(sym):
+            st.info("Ratio / difference ticker: price = the ratio (difference) of the two futures; open interest = relative OI (A ÷ B or A − B); volume = leg A's.")
+    else:
+        fno = st.checkbox("Only stocks with futures (open interest exists)", value=True, key="poi_fno")
+        syms, notes = scv_universe(uni, [], fno)
+        for nt in notes:
+            st.caption(f"ℹ️ {nt}")
+        if not syms:
+            st.warning("No stocks found for this universe (list download failed?).")
+            return
+        sym = st.selectbox(f"Stock ({len(syms)} in the universe)", syms, key="poi_stock")
+    inst = st.radio("Instrument", ["Futures (price vs OI)", "Options (one chart for CE + one for PE)"], horizontal=True, key="poi_inst")
+    opt = inst.startswith("Options")
+    if opt and is_pair(sym):
+        st.info("Options need a single (non-ratio) index or F&O stock.")
+        return
+    a = st.columns(6)
+    tf = w_sel("Timeframe", "poi_tf", SCV_TFS, "15m", box=a[0])
+    days = w_num("Period (days of history)", "poi_days", 10, box=a[1], min_value=1, max_value=80)
+    n = int(w_num("Look-back candles (n)", "poi_n", 3, box=a[2], min_value=1, max_value=50))
+    vx = w_num("Aggressive: volume ≥ × avg", "poi_vx", 1.5, box=a[3], min_value=0.0, step=0.1)
+    atrx = w_num("Aggressive: move ≥ × avg range", "poi_atrx", 1.0, box=a[4], min_value=0.0, step=0.1)
+    nbar = int(w_num("Candles to plot", "poi_bars", 200, box=a[5], min_value=30, step=10))
+    b = st.columns(6)
+    o = {"price": b[0].selectbox("Price as", ["Line", "Candlestick", "OHLC", "Area"], key="poi_ps"), "oi": b[1].selectbox("OI as", ["Line", "Bar", "Area"], key="poi_os"),
+         "doi": b[2].selectbox("Change in OI as", ["Bar", "Line", "Area"], key="poi_ds"), "vol": b[3].selectbox("Volume as", ["Bar", "Line", "Area"], key="poi_vs"),
+         "height": int(w_num("Chart height", "poi_h", 620, box=b[4], min_value=400, step=20))}
+    o["pies"] = b[5].checkbox("Show pies", value=True, key="poi_pies")
+    c = st.columns(5)
+    o["show_oi"] = c[0].checkbox("Show OI line", value=True, key="poi_showoi")
+    o["show_doi"] = c[1].checkbox("Show change in OI", value=True, key="poi_showdoi")
+    o["strip"] = c[2].checkbox("Status strip on charts", value=True, key="poi_strip")
+    o["marks"] = c[3].checkbox("Mark unusual candles", value=True, key="poi_marks")
+    auto = c[4].checkbox("Auto-refresh every 60 s", value=False, key="poi_auto")
+    u = st.columns(5)
+    umode = u[0].selectbox("Unusual activity measured as", ["σ (z-score vs last 50 candles)", "Percent", "Absolute number"], key="poi_um")
+    mk = {"σ (": "z", "Per": "pct", "Abs": "abs"}[umode[:3]]
+    lab = {"z": "σ ≥", "pct": "% ≥", "abs": "abs ≥ (0 = off)"}[mk]
+    thr = {it: float(w_num(f"{it}: {lab}", f"poi_u_{mk}_{it}", POI_DEF[mk][it], box=u[1 + i], min_value=0.0, step=0.5 if mk == "z" else 1.0)) for i, it in enumerate(POI_ITEMS)}
+    if mk == "pct":
+        st.caption("Percent: price = candle move %, volume = % above its 50-candle average, OI = % change over n candles, change in OI = % of OI in one candle.")
+    if not ready:
+        st.info("🔒 Add your Dhan client id and access token in the sidebar (tick 'Use Dhan data') - the charts, status and summary are shown once the token is present.")
+        return
+    octx = None
+    if opt:
+        res = dhan_resolve_underlying(sym)
+        if not res:
+            st.warning(f"{sym}: Dhan option data exists for NIFTY / BANKNIFTY / SENSEX / FINNIFTY and NSE F&O stocks only.")
+            return
+        sid, seg_u = res[0], res[1]
+        exps = st.session_state.setdefault("poi_exps", {})
+        if sym not in exps:
+            exps[sym], _e = zh_expiries(creds, sid, seg_u)
+        elist = [str(e) for e in (exps.get(sym) or [])]
+        if not elist:
+            st.warning("Dhan returned no expiries for this underlying.")
+            return
+        e1, e2 = st.columns([1, 3])
+        expiry = w_sel("Expiry", f"poi_exp_{slug(sym)}", elist, elist[0], box=e1)
+        chain_cache = st.session_state.setdefault("poi_chain", {})
+        ck = (sym, expiry)
+        if ck not in chain_cache or (datetime.now() - chain_cache[ck][0]).total_seconds() > 60:
+            spot_, ch_, err_ = zh_chain(creds, sid, seg_u, expiry)
+            chain_cache[ck] = (datetime.now(), spot_, ch_, err_)
+        _t, spot_, ch_, err_ = chain_cache[ck]
+        if ch_ is None or not spot_:
+            st.warning(f"Could not read the option chain ({err_}).")
+            return
+        ks = sorted(ch_["strike"].unique())
+        ai = int(np.argmin(np.abs(np.asarray(ks) - spot_)))
+        near = ks[max(0, ai - 25): ai + 26]
+        atm_k = ks[ai]
+        kc = e2.columns(3)
+        ce_k = kc[0].selectbox("CE strike", near, index=near.index(atm_k), key=f"poi_cek_{slug(sym)}_{expiry}", format_func=lambda v: f"{v:g}" + ("  (ATM)" if v == atm_k else ""))
+        pe_k = kc[1].selectbox("PE strike", near, index=near.index(atm_k), key=f"poi_pek_{slug(sym)}_{expiry}", format_func=lambda v: f"{v:g}" + ("  (ATM)" if v == atm_k else ""))
+        kc[2].caption(f"Spot {spot_:,.2f} · ATM {atm_k:g}")
+        sid_of = {}
+        for side, k in (("CE", ce_k), ("PE", pe_k)):
+            r_ = ch_[(ch_["strike"] == k) & (ch_["side"] == side)]
+            sid_of[side] = (str(r_["secid"].iloc[0]) if len(r_) and str(r_["secid"].iloc[0]) not in ("", "0", "nan") else None, float(k))
+        if not all(v[0] for v in sid_of.values()):
+            st.warning("The chain has no security id for the chosen strike - pick another strike.")
+            return
+        octx = {"CE": sid_of["CE"], "PE": sid_of["PE"], "seg": "BSE_FNO" if dhan_name(sym) == "SENSEX" else "NSE_FNO",
+                "instr": "OPTIDX" if ticker_class(sym) == "index" else "OPTSTK", "expiry": expiry, "spot": float(spot_)}
+
+    def show():
+        st.session_state["_grp"] = "Price vs OI"
+        force = st.button("🔄 Load / refresh", key="poi_go") or bool(auto)
+        if opt:
+            poi_opt_render(cfg, sym, octx, tf, days, n, vx, atrx, nbar, o, mk, thr, force)
+            return
+        df, msg, ts = poi_get(cfg, sym, tf, days, force)
+        if df is None:
+            st.error(msg or "No data returned.")
+            return
+        d = df.copy()
+        if d["oi"].isna().all():
+            st.warning(f"{sym}: Dhan returned no open interest for this series.")
+            return
+        d["doi"] = d["oi"].diff()
+        if len(d) < max(3 * n, 20) + 2:
+            st.warning(f"Only {len(d)} candles - widen the period or reduce the look-back.")
+            return
+        status = poi_status(d, n, vx, atrx)
+        M, Z = poi_metrics(d, n)
+        F = poi_flags(M, Z, mk, thr)
+        now = str(status.iloc[-1]) or "Other / no clear status"
+        who, act, _w = POI_INFO.get(now, POI_INFO["Other / no clear status"])
+        st.markdown(f"<div style='padding:10px 16px;border-radius:10px;background:{POI_COL.get(now, '#555')}22;border:2px solid {POI_COL.get(now, '#555')};"
+                    f"font-size:1.5rem;font-weight:700;color:{POI_COL.get(now, '#ddd')}'>{sym} · {tf} · STATUS: {now.upper()} "
+                    f"<span style='font-size:1rem;font-weight:500;color:#cfd8e6'> - {who} · {act} · data {ts}</span></div>", unsafe_allow_html=True)
+        w = d.iloc[-nbar:]
+        sw, Fw = status.reindex(w.index), F.reindex(w.index)
+        base = f"{sym} {tf} (futures)"
+        plot(poi_figure(w, f"{base}: price vs open interest vs change in OI, volume below", 1, o, sw, Fw, sym, tf), "poi_c1", export=False)
+        plot(poi_figure(w, f"{base}: price vs change in OI, volume below", 2, o, sw, Fw, sym, tf), "poi_c2", export=False)
+        if o["pies"]:
+            st.plotly_chart(poi_pies(w, sw), key="poi_pie", **STRETCH)
+        st.markdown("##### Unusual activity")
+        lastM, lastZ, lastF = M.iloc[-1], Z.iloc[-1], F.iloc[-1]
+        t_ = st.columns(4)
+        for i_, it in enumerate(POI_ITEMS):
+            pc, ab = lastM[f"{it}|pct"], lastM[f"{it}|abs"]
+            t_[i_].metric(("🔥 " if lastF[it] else "") + it + (" (n-candle)" if it == "Open interest" else ""), f"{ab:+,.2f}" if it == "Price" else f"{ab:,.0f}",
+                          f"{pc:+.2f}%" if np.isfinite(pc) else None, delta_color="off")
+        ev = []
+        for ts_ in F.index[-80:][::-1]:
+            for it in POI_ITEMS:
+                if F.at[ts_, it]:
+                    ev.append({"Time (IST)": fmt_ts(ts_), "What": it, "Value": float(M.at[ts_, f"{it}|abs"]), "Percent": float(M.at[ts_, f"{it}|pct"]),
+                               "σ vs normal": float(Z.at[ts_, it]) if np.isfinite(Z.at[ts_, it]) else None, "Status then": str(status.at[ts_])})
+        if ev:
+            st.dataframe(pd.DataFrame(ev).round(2), hide_index=True, **STRETCH)
+        else:
+            st.caption("Nothing unusual in the last 80 candles at the chosen thresholds.")
+        st.markdown("##### What the chart is saying")
+        for ln in poi_summary(d, n, status, M, F, sym):
+            st.markdown(ln)
+        downloads(w.assign(status=sw), f"price_vs_oi_{slug(sym)}", "poi_dl")
+
+    st.fragment(run_every=60 if auto else None)(show)()
+    if not uni.startswith("Ticker") and syms and not opt:
+        with st.expander("🔍 Scan the whole universe for its current status"):
+            cap = int(w_num("Max stocks to scan", "poi_cap", 30, min_value=1, max_value=300))
+            if st.button("Scan status", key="poi_scan"):
+                rows, prog = [], st.progress(0.0)
+                for i, s_ in enumerate(syms[:cap]):
+                    prog.progress((i + 1) / min(cap, len(syms)), text=f"{s_} ({i + 1}/{min(cap, len(syms))})")
+                    d_, m_ = poi_get(cfg, s_, tf, days)[:2]
+                    if d_ is None or d_["oi"].isna().all() or len(d_) < max(3 * n, 20) + 2:
+                        continue
+                    d_ = d_.copy()
+                    d_["doi"] = d_["oi"].diff()
+                    s0 = poi_status(d_, n, vx, atrx)
+                    M0, Z0 = poi_metrics(d_, n)
+                    F0 = poi_flags(M0, Z0, mk, thr)
+                    nw = str(s0.iloc[-1])
+                    rows.append({"Symbol": s_, "Status": nw, "Who dominates": POI_INFO.get(nw, POI_INFO["Other / no clear status"])[0], "Stance": POI_INFO.get(nw, POI_INFO["Other / no clear status"])[1],
+                                 f"Price % ({n})": round((d_["close"].iloc[-1] / d_["close"].iloc[-1 - n] - 1) * 100, 2), f"OI % ({n})": round((d_["oi"].iloc[-1] / d_["oi"].iloc[-1 - n] - 1) * 100, 2),
+                                 "Volume × avg": round(float(d_["volume"].iloc[-1] / d_["volume"].rolling(20, min_periods=5).mean().shift(1).iloc[-1]), 2),
+                                 "Unusual": ", ".join(i_ for i_ in POI_ITEMS if F0.iloc[-3:][i_].any())})
+                prog.empty()
+                st.session_state["poi_scanres"] = pd.DataFrame(rows)
+            R = st.session_state.get("poi_scanres")
+            if R is not None and len(R):
+                pick = st.multiselect("Filter status", sorted(R["Status"].unique()), default=[], key="poi_sf")
+                st.dataframe(R[R["Status"].isin(pick)] if pick else R, hide_index=True, **STRETCH)
+
+
+
 def main():
     st.markdown("<style>div[data-testid='stMetricValue']{font-size:1.25rem}</style>", unsafe_allow_html=True)
     st.title("📈 Algo Trading Platform")
@@ -11983,10 +12561,10 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
                                                             "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups",
-                                                            "🦶 Footprint", "📊 OI & IV chain"])
+                                                            "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI"])
     with t1:
         tabrun("Backtesting", tab_backtest, cfg)
     with t2:
@@ -12019,6 +12597,8 @@ def main():
         tabrun("Footprint", tab_footprint, cfg)
     with t16:
         tabrun("OI & IV chain", tab_oichain, cfg)
+    with t17:
+        tabrun("Price vs OI", tab_poi, cfg)
     alert_flush()
 
 
