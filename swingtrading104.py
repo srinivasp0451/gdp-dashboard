@@ -3548,6 +3548,47 @@ def ratio_ui(prefix, op="/"):
     return ratio_state(prefix, op)
 
 
+SB_BTN_SKIP = ("sb", "ca", "fx")      # these already have their own sidebar link / are the sidebar
+
+
+def cb_use_sb_ticker(prefix, multi=False):
+    """Copy the sidebar ticker into a tab's own ticker selector (same mapping as set_sidebar_ticker)."""
+    ss = st.session_state
+    sym = ss.get("_sb_sym")
+    if not sym:
+        return
+    m = ticker_map()
+    lab = next((k for k, v in m.items() if v == sym), None)
+    if multi:
+        if lab:
+            ss[f"{prefix}_tk"], ss[f"{prefix}_custom"] = [lab], ""
+        else:
+            ss[f"{prefix}_tk"], ss[f"{prefix}_custom"] = [], sym
+        return
+    if lab:
+        ss[f"{prefix}_tk"] = lab
+    elif is_pair(sym):
+        a, op_, b = split_pair(sym)
+        ss[f"{prefix}_tk"] = RATIO_LABEL if op_ == "/" else DIFF_LABEL
+        sub = "r" if op_ == "/" else "d"
+        for leg_k, leg in (("a", a), ("b", b)):
+            pre = f"{prefix}_{sub}_{leg_k}"
+            l2 = next((k for k, v in TICK_FLAT.items() if v == leg and not is_pair(v)), None)
+            if l2:
+                ss[f"{pre}_sel"] = l2
+            else:
+                ss[f"{pre}_sel"], ss[f"{pre}_txt"] = CUSTOM_LABEL, leg
+    else:
+        ss[f"{prefix}_tk"], ss[f"{prefix}_custom"] = CUSTOM_LABEL, sym
+
+
+def use_sb_button(prefix, multi=False, box=None):
+    if prefix in SB_BTN_SKIP:
+        return
+    (box or st).button("⬅ Use sidebar ticker", on_click=cb_use_sb_ticker, args=(prefix, multi), key=f"{prefix}_use_sb",
+                       help="Copy the ticker chosen in the left sidebar into this tab's selector")
+
+
 def ticker_single(prefix="sb", default_label="Indices · NIFTY 50"):
     m = ticker_map()
     sel = w_sel("Ticker", f"{prefix}_tk", list(m.keys()) + [CUSTOM_LABEL, RATIO_LABEL, DIFF_LABEL], default_label)
@@ -3568,6 +3609,7 @@ def ticker_single(prefix="sb", default_label="Indices · NIFTY 50"):
         st.caption(f"Difference ticker (ticker 1 − ticker 2, in price points): `{sym}`")
     else:
         sym = m[sel]
+    use_sb_button(prefix)
     return sym, sel
 
 
@@ -3580,6 +3622,7 @@ def ticker_multi(prefix, default=None, custom_default="", title="Tickers"):
     names = c1.multiselect(title, list(m.keys()), key=key)
     with c2:
         custom = w_txt("Custom tickers (comma separated; symbol or alias; A/B = ratio, A - B = difference)", f"{prefix}_custom", custom_default)
+    use_sb_button(prefix, True)
     with st.expander("➕ Build a custom ratio (ticker 1 / ticker 2)"):
         sym, lab = ratio_ui(f"{prefix}_r")
         b1, b2 = st.columns(2)
@@ -3744,6 +3787,7 @@ def render_sidebar():
                        "Use any alias or Yahoo symbol in the Custom ticker / ratio boxes on every tab.")
         st.session_state["aliases"] = parse_aliases(st.session_state["sb_alias"])
         sym, sel = ticker_single("sb")
+        st.session_state["_sb_sym"] = sym
         c1, c2 = st.columns(2)
         tf = w_sel("Timeframe", "sb_tf", TF_LIST, "1m", box=c1)
         periods = TF_PERIODS[tf]
@@ -4090,7 +4134,7 @@ def brighten(fig):
     return fig
 
 
-def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, max_bars=1500, uirev="x"):
+def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, max_bars=1500, uirev="x", live=False, click=False):
     d = df.iloc[-max_bars:]
     off = len(df) - len(d)
     x = d.index.tz_localize(None)
@@ -4112,12 +4156,28 @@ def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, 
                                  marker=dict(symbol="triangle-down", size=11, color="#ff5252")))
         fig.add_trace(go.Scatter(x=xx, y=t["Exit Price"], mode="markers", name="Exit",
                                  marker=dict(symbol="x", size=9, color="#ffffff")))
+    nm_ = (lambda n: n) if live else (lambda n: None)          # live chart: named shapes so the browser can move them
     if pos:
-        fig.add_hline(y=pos["entry"], line=dict(color="#4aa3ff", dash="dot"), annotation_text="Entry")
+        fig.add_hline(y=pos["entry"], line=dict(color="#4aa3ff", dash="dot"), annotation_text="Entry", name=nm_("lv_entry"))
         if pos["sl"] is not None:
-            fig.add_hline(y=pos["sl"], line=dict(color="#ff5252", dash="dash"), annotation_text="SL")
+            fig.add_hline(y=pos["sl"], line=dict(color="#ff5252", dash="dash"), annotation_text="SL", name=nm_("lv_sl"), editable=bool(live))
         if pos["tgt"] is not None:
-            fig.add_hline(y=pos["tgt"], line=dict(color="#00e676", dash="dash"), annotation_text="Target")
+            fig.add_hline(y=pos["tgt"], line=dict(color="#00e676", dash="dash"), annotation_text="Target", name=nm_("lv_tgt"), editable=bool(live))
+    if live:
+        fig.add_hline(y=float(d["close"].iloc[-1]), line=dict(color="#bdbdbd", dash="dot", width=1), annotation_text="LTP",
+                      annotation_position="bottom right", name="lv_ltp")
+    if click and len(d) > 5:                                   # invisible click grid: click anywhere on the chart to pick a price level
+        w_ = d.iloc[-120:]
+        lo_, hi_ = float(w_["low"].min()), float(w_["high"].max())
+        pad_ = (hi_ - lo_) * 0.06 or 1.0
+        ys_ = np.linspace(lo_ - pad_, hi_ + pad_, 90)
+        xs_ = x[-len(w_):][::2]
+        gx_ = np.repeat(np.asarray(xs_), len(ys_))
+        gy_ = np.tile(ys_, len(xs_))
+        fig.add_trace(go.Scatter(x=gx_, y=gy_, mode="markers", name="click grid", showlegend=False, hovertemplate="%{y:,.2f}<extra>click to pick</extra>",
+                                 marker=dict(size=13, color="rgba(0,0,0,0)"),
+                                 selected=dict(marker=dict(color="#ffd400", size=9, opacity=1)),
+                                 unselected=dict(marker=dict(opacity=0))))
     fig.update_layout(title=title, template="plotly_dark", height=height, margin=dict(l=10, r=10, t=40, b=10),
                       xaxis_rangeslider_visible=False, uirevision=uirev, legend=dict(orientation="h", y=1.02, x=0),
                       xaxis=dict(rangebreaks=rbreaks(sym, tf)))
@@ -5342,6 +5402,241 @@ def style_pnl(df, cols):
     return (sty.map if hasattr(sty, "map") else sty.applymap)(fn, subset=cols) if cols else sty
 
 
+# ----------------------------------------------------------------------------
+# Live chart: draw once, then the browser only moves the forming candle + SL / target / LTP lines
+# ----------------------------------------------------------------------------
+PLOTLY_JS_URL = "https://cdn.jsdelivr.net/npm/plotly.js-dist-min@4.1.1/plotly.min.js"
+
+
+def live_sig(L):
+    """Structure of the live chart. While it is unchanged only the forming candle and the level lines are patched in the browser;
+    when it changes (new candle, position opened / closed, SL or target added / removed, quantity added) the chart is redrawn once."""
+    v = L.get("view")
+    t = str(v["df"].index[-1]) if v else ""
+    ps = tuple((s_, p["qty"], len(p["adds"]), p["sl"] is None, p["tgt"] is None, round(float(p["entry"]), 6))
+               for s_, p in (("pos", L["pos"]), ("pos2", L.get("pos2"))) if p)
+    return (t, ps)
+
+
+def live_patch_js(L, cfg):
+    """Emit a tiny script that updates the last candle (open / high / low / close) and the entry / SL / target / LTP lines of the
+    already drawn live chart - like TradingView's forming candle. Nothing is re-sent for the chart itself."""
+    v = L.get("view")
+    if not v or L.get("ltp") is None:
+        return
+    import json
+    d = v["df"]
+    t = pd.Timestamp(d.index[-1])
+    t = t.tz_localize(None) if t.tzinfo else t
+    r = d.iloc[-1]
+    pos = None if (cfg and cfg["strategy"] == STRADDLE) else (L["pos"] or L.get("pos2"))
+    tfs = TF_MIN.get(cfg["tf"], 1) * 60 if cfg else 0
+    off = d.index[-1].utcoffset().total_seconds() if getattr(d.index[-1], "tzinfo", None) else 19800
+    end_ms = (int((t - pd.Timestamp("1970-01-01")).total_seconds()) + tfs) * 1000 if 0 < tfs < 86400 else None
+    P = {"end": end_ms, "off": off, "t": t.strftime("%Y-%m-%dT%H:%M:%S"), "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]), "c": float(r["close"]),
+         "ltp": float(L["ltp"]), "entry": (float(pos["entry"]) if pos else None), "sl": (float(pos["sl"]) if pos and pos["sl"] is not None else None),
+         "tgt": (float(pos["tgt"]) if pos and pos["tgt"] is not None else None)}
+    js = ("(function(){var P=" + json.dumps(P) + ";var U=" + json.dumps(PLOTLY_JS_URL) + ";"
+          "function norm(x){return String(x instanceof Date?x.toISOString():x).replace(' ','T').slice(0,19);}"
+          "function apply(Pl,gd){var tr=gd.data&&gd.data[0];if(!tr||tr.type!=='candlestick'||!tr.x||!tr.x.length)return;"
+          "if(window.__lvDown||Date.now()-(window.__lvDrag||0) < 2500)return;var n=tr.x.length-1;if(norm(tr.x[n])!==P.t)return;"
+          "function dec(a){if(a&&a.bdata){var b=atob(a.bdata),u=new Uint8Array(b.length);for(var i=0;i < b.length;i++)u[i]=b.charCodeAt(i);"
+          "var T={f8:Float64Array,f4:Float32Array,i4:Int32Array,i2:Int16Array,i1:Int8Array,u1:Uint8Array,u2:Uint16Array,u4:Uint32Array}[a.dtype]||Float64Array;"
+          "return Array.from(new T(u.buffer));}return a;}"
+          "['open','high','low','close'].forEach(function(k){tr[k]=dec(tr[k]);});"
+          "tr.open[n]=P.o;tr.high[n]=Math.max(P.h,P.o,P.c);tr.low[n]=Math.min(P.l,P.o,P.c);tr.close[n]=P.c;"
+          "var rel={},sh=gd.layout.shapes||[],an=gd.layout.annotations||[],lab={lv_entry:'Entry',lv_sl:'SL',lv_tgt:'Target',lv_ltp:'LTP'};"
+          "var val={lv_entry:P.entry,lv_sl:P.sl,lv_tgt:P.tgt,lv_ltp:P.ltp};"
+          "sh.forEach(function(s,i){if(s&&s.name&&val[s.name]!=null){rel['shapes['+i+'].y0']=val[s.name];rel['shapes['+i+'].y1']=val[s.name];"
+          "}});"
+          "an.forEach(function(a,j){if(!a||!a.text)return;var k=null;for(var nm in lab){if(a.text===lab[nm]||a.text.indexOf(lab[nm]+' ')===0)k=nm;}"
+          "if(k&&val[k]!=null){rel['annotations['+j+'].y']=val[k];rel['annotations['+j+'].text']=lab[k]+' '+Number(val[k]).toFixed(2);}});"
+          "var p=Pl.redraw(gd);var q=function(){return Object.keys(rel).length?Pl.relayout(gd,rel):null;};"
+          "if(p&&p.then){p.then(q);}else{q();}}"
+          "function go(n){var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');"
+          "var Pl=window.Plotly||window.__algoPlotly;"
+          "if(!gd||!gd.data){if(n < 40)setTimeout(function(){go(n+1)},150);return;}"
+          "if(!Pl){if(!window.__algoPlotlyLoading){window.__algoPlotlyLoading=true;var sc=document.createElement('script');sc.src=U;"
+          "sc.onload=function(){window.__algoPlotly=window.Plotly;};document.head.appendChild(sc);}"
+          "if(n < 200)setTimeout(function(){go(n+1)},150);return;}"
+          "try{apply(Pl,gd);}catch(e){}}"
+          "go(0);})();")
+    js += ("(function(){var P=" + json.dumps({"end": end_ms, "off": off, "ltp": float(L["ltp"])}) + ";"
+           "window.__lvCD={end:P.end,off:P.off,y:P.ltp,stamp:Date.now()};"
+           "if(!window.__lvCDT){window.__lvCDT=setInterval(function(){var c=window.__lvCD;"
+           "var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');if(!gd||!gd._fullLayout||!c)return;"
+           "var el=gd.querySelector('.lv-cd');"
+           "if(!c.end||Date.now()-c.stamp > 9000){if(el)el.style.display='none';return;}"
+           "if(!el){el=document.createElement('div');el.className='lv-cd';"
+           "el.style.cssText='position:absolute;pointer-events:none;z-index:5;background:rgba(60,60,70,0.85);color:#fff;font:600 11px monospace;padding:1px 5px;border-radius:3px;';gd.appendChild(el);}"
+           "var rem=Math.max(0,Math.floor((c.end-(Date.now()+c.off*1000))/1000));"
+           "var h=Math.floor(rem/3600),m=Math.floor((rem%3600)/60),s=rem%60;"
+           "var tx=(h>0?h+':':'')+('0'+m).slice(-2)+':'+('0'+s).slice(-2);"
+           "var ya=gd._fullLayout.yaxis,xa=gd._fullLayout.xaxis;var y=ya._offset+ya.l2p(c.y);"
+           "y=Math.min(Math.max(y,ya._offset),ya._offset+ya._length-16);"
+           "el.textContent=tx;el.style.display='block';el.style.top=(y+3)+'px';el.style.left=(xa._offset+xa._length-el.offsetWidth-4)+'px';},1000);}"
+           "function bind(){var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');"
+           "if(!gd||!gd.on||gd.__lvBound||!window.Plotly)return;gd.__lvBound=true;"
+           "gd.addEventListener('mousedown',function(){window.__lvDown=true;});document.addEventListener('mouseup',function(){if(window.__lvDown){window.__lvDown=false;window.__lvDrag=Date.now();}});"
+           "gd.on('plotly_relayout',function(ev){var sh=gd.layout.shapes||[];var fix={},send=null;"
+           "for(var k in ev){var m=k.match(/^shapes\\[(\\d+)\\]\\.y0$/);if(!m)continue;var i=+m[1],nm=sh[i]&&sh[i].name;"
+           "if((nm==='lv_sl'||nm==='lv_tgt')&&ev['shapes['+i+'].x0']!==undefined&&ev['shapes['+i+'].x0']!==0){var y=ev[k];fix['shapes['+i+'].x0']=0;fix['shapes['+i+'].x1']=1;fix['shapes['+i+'].y0']=y;fix['shapes['+i+'].y1']=y;"
+           "send=[nm==='lv_sl'?'sl':'tgt',y];}}"
+           "if(send){window.__lvDrag=Date.now();window.Plotly.relayout(gd,fix);"
+           "var inp=document.querySelector('.st-key-lv_drag input');if(inp){var st=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;"
+           "st.call(inp,send[0]+'|'+Number(send[1]).toFixed(4)+'|'+Date.now());inp.dispatchEvent(new Event('input',{bubbles:true}));"
+           "inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));inp.blur();}}});}"
+           "var n=0;var iv=setInterval(function(){n++;bind();if(n > 30)clearInterval(iv);},300);"
+           "})();")
+    if re.search(r"<[/\w!]", js):                       # the HTML sanitiser drops scripts containing '<x' (mXSS guard)
+        return
+    L["_patch_n"] = L.get("_patch_n", 0) + 1
+    st.html(f"<span style='display:none'>lv {L['_patch_n']} {time.time()}</span><script>{js}</script>", unsafe_allow_javascript=True)
+
+
+def cb_live_set(slot, what, val):
+    """Move the stop-loss or target of an open live position (validated against the current price)."""
+    ss = st.session_state
+    L = live_state()
+    pos = L.get(slot)
+    if not pos or L.get("ltp") is None:
+        ss["_lv_msg"] = (time.time(), "warn", "No open position to adjust.")
+        return
+    px = float(pos.get("px", L["ltp"])) if pos.get("leg") else float(L["ltp"])
+    sd = pos["side"]
+    try:
+        val = float(val)
+    except Exception:  # noqa
+        ss["_lv_msg"] = (time.time(), "warn", "Enter a number.")
+        return
+    if what == "sl":
+        if not sd * (px - val) > 0:
+            ss["_lv_msg"] = (time.time(), "warn", f"Stop-loss must be {'below' if sd > 0 else 'above'} the current price {px:,.2f} for this {'long' if sd > 0 else 'short'}.")
+            return
+        old, pos["sl"] = pos["sl"], val
+        logmsg(L, f"SL moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
+    elif what == "tgt":
+        if not sd * (val - px) > 0:
+            ss["_lv_msg"] = (time.time(), "warn", f"Target must be {'above' if sd > 0 else 'below'} the current price {px:,.2f} for this {'long' if sd > 0 else 'short'}.")
+            return
+        old, pos["tgt"], pos["tgt_disp"] = pos["tgt"], val, False
+        logmsg(L, f"Target moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
+    elif what == "tgt_off":
+        pos["tgt"] = None
+        logmsg(L, "Target removed")
+    ss["_lv_msg"] = (time.time(), "ok", "Updated: " + ("stop-loss" if what == "sl" else "target") + (f" = {val:,.2f}" if what != "tgt_off" else " removed"))
+    L["_click"] = None
+
+
+def cb_live_drag():
+    """A stop-loss / target line was dragged on the chart: the browser wrote 'sl|price|nonce' into the hidden box."""
+    ss = st.session_state
+    raw = ss.get("lv_drag") or ""
+    ss["lv_drag"] = ""
+    try:
+        what, val, _ = raw.split("|")
+        L = live_state()
+        slot = "pos" if L["pos"] else "pos2"
+        cb_live_set(slot, what, float(val))
+    except Exception:  # noqa
+        pass
+
+
+def live_click_level():
+    """Price level of the latest (unused) click on the live chart, remembered between the 2-second refreshes."""
+    return live_state().get("_click")
+
+
+def live_adjust_ui(L, poss, ltp):
+    """Move stop-loss / target of the open position(s) while live: number boxes, nudge buttons, breakeven, or click a level on the chart."""
+    ss = st.session_state
+    clicked = live_click_level()
+    with st.expander("🎯 Adjust SL / target (live)", expanded=True):
+        st.caption("Changes apply immediately to the running position (stop-loss and target are monitored by this app on every tick, "
+                   "no broker order is modified) and the lines on the chart move at once. Drag the red SL or green target line on the chart to move it, or click anywhere on the chart to pick a price "
+                   "level, then press *Set SL here* / *Set target here*.")
+        msg = ss.get("_lv_msg")
+        if msg and time.time() - msg[0] < 10:
+            (st.success if msg[1] == "ok" else st.warning)(msg[2])
+        for slot, p in (("pos", L["pos"]), ("pos2", L.get("pos2"))):
+            if not p:
+                continue
+            px = float(p.get("px", ltp)) if p.get("leg") else float(ltp)
+            tag = f"BUY {p['leg']}" if p.get("leg") else ("LONG" if p["side"] > 0 else "SHORT")
+            st.markdown(f"**{tag}** · entry `{_nz(p['entry'])}` · price `{_nz(px)}` · SL `{'—' if p['sl'] is None else _nz(p['sl'])}` · "
+                        f"target `{'—' if p['tgt'] is None else _nz(p['tgt'])}`" + (" (display only)" if p.get("tgt_disp") else ""))
+            k = f"lv_adj_{slot}"
+            stamp = str(p["t_entry"])
+            if ss.get(k + "_stamp") != stamp:                   # new position: prefill the boxes once
+                ss[k + "_stamp"] = stamp
+                ss[k + "_sl"] = float(p["sl"] if p["sl"] is not None else px - p["side"] * max(px * 0.005, 1e-4))
+                ss[k + "_tg"] = float(p["tgt"] if p["tgt"] is not None else px + p["side"] * max(px * 0.005, 1e-4))
+                ss[k + "_step"] = float(round(max(px * 0.001, 0.05), 2))
+            a, b, c3 = st.columns(3)
+            a.number_input("New stop-loss", key=k + "_sl", format="%.4f", step=float(ss[k + "_step"]))
+            b.number_input("New target", key=k + "_tg", format="%.4f", step=float(ss[k + "_step"]))
+            c3.number_input("Nudge step (points)", key=k + "_step", min_value=0.0001, format="%.4f")
+            stp = float(ss[k + "_step"])
+            r = st.columns(4)
+            r[0].button("Set SL", key=k + "_bsl", on_click=cb_live_set, args=(slot, "sl", ss[k + "_sl"]), **STRETCH)
+            r[1].button("Set target", key=k + "_btg", on_click=cb_live_set, args=(slot, "tgt", ss[k + "_tg"]), **STRETCH)
+            r[2].button("SL → breakeven", key=k + "_be", on_click=cb_live_set, args=(slot, "sl", p["entry"]),
+                        disabled=not (p["side"] * (px - p["entry"]) > 0), help="Only possible while the trade is in profit",
+                        **STRETCH)
+            r[3].button("Remove target", key=k + "_off", on_click=cb_live_set, args=(slot, "tgt_off", 0), disabled=p["tgt"] is None,
+                        **STRETCH)
+            n_ = st.columns(4)
+            if p["sl"] is not None:
+                n_[0].button("SL +step", key=k + "_slu", on_click=cb_live_set, args=(slot, "sl", p["sl"] + stp), **STRETCH)
+                n_[1].button("SL −step", key=k + "_sld", on_click=cb_live_set, args=(slot, "sl", p["sl"] - stp), **STRETCH)
+            if p["tgt"] is not None:
+                n_[2].button("Target +step", key=k + "_tgu", on_click=cb_live_set, args=(slot, "tgt", p["tgt"] + stp), **STRETCH)
+                n_[3].button("Target −step", key=k + "_tgd", on_click=cb_live_set, args=(slot, "tgt", p["tgt"] - stp), **STRETCH)
+            if clicked is not None and not p.get("leg"):
+                st.markdown(f"📍 Clicked level on chart: **{clicked:,.2f}**")
+                q = st.columns(2)
+                q[0].button(f"Set SL here ({clicked:,.2f})", key=k + "_csl", on_click=cb_live_set, args=(slot, "sl", clicked), **STRETCH)
+                q[1].button(f"Set target here ({clicked:,.2f})", key=k + "_ctg", on_click=cb_live_set, args=(slot, "tgt", clicked), **STRETCH)
+
+
+def live_chart_block(L, cfg):
+    """The live candle chart. Drawn on full script runs only (new candle / position change / your clicks); in between the browser
+    patches the forming candle and the lines (see live_patch_js)."""
+    v = L["view"]
+    if not v or not cfg:
+        return
+    is_st = cfg["strategy"] == STRADDLE
+    pos = None if is_st else (L["pos"] or L.get("pos2"))
+    ev = plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=pos, height=520, uirev="live",
+                         live=True, click=bool(pos)),
+              "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"), on_select=bool(pos), drag_lines=bool(pos))
+    try:
+        pts = ev.selection.points if ev is not None else []
+        y_ = float(pts[-1]["y"]) if pts else None
+    except Exception:  # noqa
+        y_ = None
+    if y_ is not None and y_ != L.get("_click_seen"):
+        L["_click_seen"], L["_click"] = y_, y_            # a new click on the chart: offer it in the adjust panel
+    if not pos:
+        L["_click"] = None
+    if v["extras"]:
+        for k in ("t1", "t2"):
+            nm, d, ov = v["extras"][k]
+            plot(candle_fig(d, ov, f"{nm} ({cfg['tf']})", nm, cfg["tf"], height=340, uirev=f"live{k}"),
+                 f"live_{k}", ns="lv_", sym=nm, df=d, tf=cfg["tf"], k=cfg.get("swing_k"))
+    L["chart_sig"] = live_sig(L)
+
+
+def live_tail():
+    """Returns + activity log (own fragment so they keep updating below the chart)."""
+    L = live_state()
+    if L["trades"]:
+        with st.expander("📈 Returns (closed live trades)", expanded=False):
+            returns_section(pd.DataFrame(L["trades"]), "lv_ret", "Live returns")
+    with st.expander("Activity log"):
+        st.code("\n".join(reversed(L["log"][-25:])) or "—")
+
+
 def live_panel():
     st.session_state["_grp"] = "Live"
     """Fragment body - only this block re-runs every few seconds."""
@@ -5352,6 +5647,9 @@ def live_panel():
             live_tick(L)
         except Exception as e:  # noqa
             L["err"] = f"{type(e).__name__}: {e}"
+    if (L["running"] and not st.session_state.get("_lv_full") and L.get("chart_sig") is not None and L.get("view")
+            and live_sig(L) != L["chart_sig"]):
+        st.rerun()                                           # new candle / position change: redraw the chart once
     alert_flush()
     poss, ltp, pos = live_positions(L), L["ltp"], L["pos"]
     is_st = bool(cfg and cfg["strategy"] == STRADDLE)
@@ -5452,20 +5750,12 @@ def live_panel():
     if L["last_tick"] is not None:
         st.caption(f"Last update {L['last_tick'].strftime('%H:%M:%S')} IST · refresh every {LIVE_REFRESH_SEC}s · "
                    f"≥{REQUEST_DELAY}s between data requests")
-    v = L["view"]
-    if v:
-        plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=None if is_st else (pos or L["pos2"]), height=520, uirev="live"),
-             "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"))
-        if v["extras"]:
-            for k in ("t1", "t2"):
-                nm, d, ov = v["extras"][k]
-                plot(candle_fig(d, ov, f"{nm} ({cfg['tf']})", nm, cfg["tf"], height=340, uirev=f"live{k}"),
-                     f"live_{k}", ns="lv_", sym=nm, df=d, tf=cfg["tf"], k=cfg.get("swing_k"))
-    if L["trades"]:
-        with st.expander("📈 Returns (closed live trades)", expanded=False):
-            returns_section(pd.DataFrame(L["trades"]), "lv_ret", "Live returns")
-    with st.expander("Activity log"):
-        st.code("\n".join(reversed(L["log"][-25:])) or "—")
+    if poss:
+        live_adjust_ui(L, poss, ltp)
+    if poss and not is_st:
+        st.html("<style>.st-key-lv_drag{position:absolute;left:-9999px;height:0;overflow:hidden;}</style>")
+        st.text_input("lv_drag", key="lv_drag", on_change=cb_live_drag, label_visibility="collapsed")
+    live_patch_js(L, cfg)
 
 
 def tab_live(cfg):
@@ -5501,8 +5791,12 @@ def tab_live(cfg):
             if L["order_log"]:
                 st.dataframe(pd.DataFrame(L["order_log"]), hide_index=True, **STRETCH)
                 downloads(pd.DataFrame(L["order_log"]), "dhan_order_log", "lv_ord")
+    st.session_state["_lv_full"] = True
     frag = st.fragment(run_every=LIVE_REFRESH_SEC if L["running"] else None)(live_panel)
     frag()
+    live_chart_block(L, L["cfg"] or st.session_state.get("_cfg_now"))
+    st.session_state["_lv_full"] = False
+    st.fragment(run_every=LIVE_REFRESH_SEC if L["running"] else None)(live_tail)()
 
 
 # ----------------------------------------------------------------------------
@@ -6583,15 +6877,18 @@ def doc_btn(fg, key, title=None, info=None, table=None):
                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", key=f"{key}_docx")
 
 
-def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True):
+def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True, on_select=None, drag_lines=False):
     """st.plotly_chart with the manual drawing tools. When the sidebar switch '✏️ Drawing tools on all charts' is on, the chart gets the
     toolbar tools (line / path / shape / circle / eraser) and - for candle charts (ns, sym, df given) - the same drawing board as Chart
     analysis (trendline, ray, horizontal / vertical line, zone, channel, Fibonacci, measure, text) with drawings kept per ticker."""
+    sel_kw = dict(on_select="rerun", selection_mode="points") if on_select else {}
+    if drag_lines:                                  # live chart: SL / target lines can be dragged with the mouse
+        sel_kw["config"] = {"displaylogo": False, "edits": {"shapePosition": True}}
     if not draw_all_on():
-        st.plotly_chart(fg, key=key, **STRETCH)
+        ev = st.plotly_chart(fg, key=key, **sel_kw, **STRETCH)
         if export:
             doc_btn(fg, key, info=info, table=table)
-        return
+        return ev
     if ns and sym and df is not None and len(df) > 5:
         try:
             kk = int(k or st.session_state.get("sb_swing_k", 5) or 5)
@@ -6606,9 +6903,14 @@ def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=
         except Exception as e:  # noqa
             st.caption(f"drawing board unavailable here ({type(e).__name__})")
     fg.update_layout(newshape=dict(line=dict(color="#ffd400", width=2)), dragmode="pan")
-    st.plotly_chart(fg, key=key, config=CA_DRAW_CFG, **STRETCH)
+    cfg_ = dict(CA_DRAW_CFG)
+    if drag_lines:
+        cfg_["edits"] = {"shapePosition": True}
+    sel_kw.pop("config", None)
+    ev = st.plotly_chart(fg, key=key, config=cfg_, **sel_kw, **STRETCH)
     if export:
         doc_btn(fg, key, info=info, table=table)
+    return ev
 
 
 # ---- bins (ratio / difference tickers) ------------------------------------------------------------
