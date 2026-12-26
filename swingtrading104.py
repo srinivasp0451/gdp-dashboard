@@ -4205,9 +4205,9 @@ def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, 
             fig.add_hline(y=t_["px"], line=dict(color="#7be3a1", dash="dashdot", width=1.5), annotation_text=f"T{j_ + 1} ×{t_['qty']}",
                           annotation_position="top left", name=nm_(f"lv_tp{j_}"))
         if pos["sl"] is not None:
-            fig.add_hline(y=pos["sl"], line=dict(color="#ff5252", dash="dash"), annotation_text="SL", name=nm_("lv_sl"), editable=bool(live))
+            fig.add_hline(y=pos["sl"], line=dict(color="#ff5252", dash="dash", width=3 if live else 2), annotation_text="SL", name=nm_("lv_sl"), editable=bool(live))
         if pos["tgt"] is not None:
-            fig.add_hline(y=pos["tgt"], line=dict(color="#00e676", dash="dash"), annotation_text="Target", name=nm_("lv_tgt"), editable=bool(live))
+            fig.add_hline(y=pos["tgt"], line=dict(color="#00e676", dash="dash", width=3 if live else 2), annotation_text="Target", name=nm_("lv_tgt"), editable=bool(live))
     if live:
         fig.add_hline(y=float(d["close"].iloc[-1]), line=dict(color="#bdbdbd", dash="dot", width=1), annotation_text="LTP",
                       annotation_position="bottom right", name="lv_ltp")
@@ -5943,7 +5943,7 @@ def live_adjust_ui(L, poss, ltp):
     clicked = live_click_level()
     with st.expander("🎯 Adjust SL / target (live)", expanded=True):
         st.caption("Changes apply immediately to the running position (stop-loss and target are monitored by this app on every tick, "
-                   "no broker order is modified) and the lines on the chart move at once. Drag the red SL or green target line on the chart to move it, or click anywhere on the chart to pick a price "
+                   "no broker order is modified) and the lines on the chart move at once. Drag the red SL or green target line on the chart to move it, or (tick *Pick a price level by clicking the chart*) click anywhere to pick a price "
                    "level, then press *Set SL here* / *Set target here*.")
         msg = ss.get("_lv_msg")
         if msg and time.time() - msg[0] < 10:
@@ -6003,11 +6003,14 @@ def live_chart_block(L, cfg):
     nbars = c_[0].slider("Candles shown", 20, 300, 80, key="lv_nbars")
     follow = c_[1].checkbox("Follow latest candle", value=True, key="lv_follow", help="Each new candle re-centres the chart on the latest candles. "
                             "Untick to keep your own zoom / pan.")
+    pick = c_[2].checkbox("Pick a price level by clicking the chart", value=False, key="lv_pick",
+                          help="Off = smooth dragging of the SL / target lines (recommended). On = every click on the chart is read as a level to pick, "
+                               "which reloads the chart and can interrupt a drag.")
     pv = dict(pos, entry=pos_avg(pos)) if pos else None
     ev = plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=pv, height=560,
                          uirev=(f"live-{v['df'].index[-1]}-{nbars}" if follow else "live-fixed"),
-                         live=True, click=bool(pos), view=nbars),
-              "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"), on_select=bool(pos), drag_lines=bool(pos))
+                         live=True, click=bool(pos) and pick, view=nbars),
+              "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"), on_select=bool(pos) and pick, drag_lines=bool(pos))
     try:
         pts = ev.selection.points if ev is not None else []
         y_ = float(pts[-1]["y"]) if pts else None
@@ -7342,12 +7345,18 @@ def ca_bins(series, key, edges, fwd):
         for nm, s in series.items():
             ret = s.pct_change().to_numpy(float)
             f = (s.shift(-fwd) / s - 1).to_numpy(float) if fwd > 0 else np.full(len(s), np.nan)
+            fp = (s.shift(-fwd) - s).to_numpy(float) if fwd > 0 else np.full(len(s), np.nan)
             rm = ret[m & np.isfinite(ret)]
             fm = f[m & np.isfinite(f)]
+            pm = fp[m & np.isfinite(fp)]
             row[f"{nm} | Cum %"] = round(float((np.prod(1 + rm) - 1) * 100), 3) if len(rm) else None
             row[f"{nm} | Avg bar %"] = round(float(rm.mean() * 100), 4) if len(rm) else None
             row[f"{nm} | Win %"] = round(float((rm > 0).mean() * 100), 1) if len(rm) else None
             row[f"{nm} | Next {fwd} bars %"] = round(float(fm.mean() * 100), 3) if len(fm) else None
+            row[f"{nm} | Next {fwd} pts"] = round(float(pm.mean()), 2) if len(pm) else None
+            row[f"{nm} | Next {fwd} up"] = round(float((pm > 0).mean() * 100), 1) if len(pm) else None
+            row[f"{nm} | Next {fwd} dir"] = (None if not len(pm) else ("▲ UP" if pm.mean() > 0 else "▼ DOWN" if pm.mean() < 0 else "– FLAT"))
+            row[f"{nm} | Next {fwd} n"] = int(len(pm))
         rows.append(row)
     return pd.DataFrame(rows), cur
 
@@ -7358,9 +7367,10 @@ def ca_bins_ui(sym, it, items, tf_):
     r = it["df"]["close"]
     kind = "Difference" if (DIFF_SEP in sym and "/" not in sym) else "Ratio"
     st.markdown(f"#### 📦 {kind} bins")
-    st.caption(f"The {kind.lower()} value range is split into equal, non-overlapping bins. For every bin, the table shows the returns of each selected ticker "
-               f"on the candles where the {kind.lower()} closed inside that bin: compounded return, average candle return, win rate and the average return over "
-               f"the following N candles. The bin the {kind.lower()} is in right now is shown in **bold**.")
+    st.caption(f"The {kind.lower()} value range is split into equal, non-overlapping bins. For every bin the table shows two things for each selected ticker: "
+               f"(1) what it did on the candles where the {kind.lower()} closed inside that bin (compounded return, average candle return, share of up candles) and "
+               f"(2) the **NEXT N candles** columns - after the {kind.lower()} was in that bin, how many % and how many points the ticker moved on average over the "
+               f"following N candles, how often it ended higher, and the expected direction (▲ up / ▼ down). The bin it is in right now is highlighted.")
     s = slug(sym)
     c = st.columns(4)
     nb = w_num("Number of bins", f"ca_bins_n_{s}", 5, box=c[0], min_value=1)
@@ -7390,7 +7400,17 @@ def ca_bins_ui(sym, it, items, tf_):
         ser[sym] = r
     tb, cur = ca_bins(ser, sym, edges, int(fw))
     show = tb.drop(columns="_cur")
-    meas = st.multiselect("Measures", ["Cum %", "Avg bar %", "Win %", f"Next {int(fw)} bars %"], default=["Cum %", f"Next {int(fw)} bars %"], key=f"ca_bins_ms_{s}")
+    N_ = int(fw)
+    LBL = {"Cum %": "Return while in this bin (compounded %)", "Avg bar %": "Average per-candle return %", "Win %": "Candles that closed up %",
+           f"Next {N_} bars %": f"NEXT {N_} candles: average move %", f"Next {N_} pts": f"NEXT {N_} candles: average move (points)",
+           f"Next {N_} up": f"NEXT {N_} candles: times it ended higher %", f"Next {N_} dir": f"NEXT {N_} candles: expected direction",
+           f"Next {N_} n": f"NEXT {N_} candles: cases counted"}
+    inv = {v: k for k, v in LBL.items()}
+    dflt = [LBL["Cum %"], LBL[f"Next {N_} bars %"], LBL[f"Next {N_} pts"], LBL[f"Next {N_} up"], LBL[f"Next {N_} dir"]]
+    meas_l = st.multiselect("Measures", list(LBL.values()), default=dflt, key=f"ca_bins_ms2_{s}",
+                            help=f"'NEXT {N_} candles' columns answer: when the {kind.lower()} was in this bin, what did each ticker do over the following "
+                                 f"{N_} candles - on average how many % and how many points it moved, and how often it ended higher.")
+    meas = [inv[x] for x in meas_l]
     show = show.reset_index(drop=True)
     cols = [("", "Bin"), ("", "Bars"), ("", "Time %")]
     data = {("", "Bin"): show["Bin"].map(lambda v: ("▶ " if False else "") + v), ("", "Bars"): show["Bars"], ("", "Time %"): show["Time %"]}
@@ -7398,15 +7418,40 @@ def ca_bins_ui(sym, it, items, tf_):
         for m_ in meas:
             c_ = f"{nm} | {m_}"
             if c_ in show.columns:
-                data[(nm, m_)] = show[c_]
-                cols.append((nm, m_))
+                data[(nm, LBL[m_])] = show[c_]
+                cols.append((nm, LBL[m_]))
     tb2 = pd.DataFrame(data)[cols]
     tb2.columns = pd.MultiIndex.from_tuples(cols)
     tb2.loc[cur, ("", "Bin")] = f"{tb2.loc[cur, ('', 'Bin')]}  ◀ now"
     hl = lambda r_: ["font-weight:700;background-color:rgba(255,212,0,0.20)" if r_.name == cur else "" for _ in r_]   # noqa: E731
-    fmt = {c_: "{:,.2f}" for c_ in cols if c_[1] in ("Time %", "Win %") or c_[1].startswith(("Cum", "Avg", "Next"))}
-    fmt.update({c_: "{:,.4f}" for c_ in cols if c_[1].startswith("Avg")})
-    st.dataframe(tb2.style.apply(hl, axis=1).format(fmt, na_rep="-"), hide_index=True, **STRETCH)
+    num_ = [c_ for c_ in cols if c_[0] and not c_[1].endswith(("direction", "counted"))]
+    fmt = {c_: "{:+,.2f}" for c_ in num_ if "move" in c_[1] or "Return while" in c_[1]}
+    fmt.update({c_: "{:,.2f}" for c_ in num_ if c_ not in fmt})
+    fmt.update({c_: "{:,.4f}" for c_ in num_ if c_[1].startswith("Average per-candle")})
+    fmt.update({c_: "{:,.0f}" for c_ in cols if c_[1].endswith("counted")})
+    ud_ = [c_ for c_ in cols if c_[0] and ("move" in c_[1] or "Return while" in c_[1] or c_[1].endswith("direction"))]
+    colr = lambda v: ("color:#00c853;font-weight:700" if (isinstance(v, (int, float)) and v > 0) or (isinstance(v, str) and v.startswith("▲"))    # noqa: E731
+                      else "color:#ff5252;font-weight:700" if (isinstance(v, (int, float)) and v < 0) or (isinstance(v, str) and v.startswith("▼")) else "")
+    sty = tb2.style.apply(hl, axis=1).format(fmt, na_rep="-")
+    sty = (sty.map if hasattr(sty, "map") else sty.applymap)(colr, subset=ud_) if ud_ else sty
+    st.dataframe(sty, hide_index=True, **STRETCH)
+    if N_ > 0:
+        lines = []
+        for nm in ser:
+            a_, b_, c_u, n_ = (show.loc[cur, f"{nm} | Next {N_} bars %"], show.loc[cur, f"{nm} | Next {N_} pts"],
+                               show.loc[cur, f"{nm} | Next {N_} up"], show.loc[cur, f"{nm} | Next {N_} n"])
+            if a_ is None or pd.isna(a_):
+                lines.append(f"- **{nm}**: no history in this bin to measure the next {N_} candles.")
+                continue
+            up_ = b_ > 0 if (b_ is not None and not pd.isna(b_) and b_ != 0) else a_ > 0      # direction follows the points moved
+            lines.append(f"- **{nm}**: {'▲ UP' if up_ else '▼ DOWN'} - on average **{a_:+.2f}% ({b_:+,.2f} points)** over the next {N_} candles; "
+                         f"it ended higher in **{c_u:.0f}%** of the {int(n_)} cases.")
+        st.markdown(f"**What this bin has meant so far** - the {kind.lower()} is now in bin **{show.loc[cur, 'Bin']}**. "
+                    f"Each time it closed in this bin in the past, over the NEXT {N_} candles:\n" + "\n".join(lines))
+        if kind == "Difference":
+            st.caption("For a difference (A − B) the % column is measured against a value that can be near zero or negative, so rely on the points moved.")
+        st.caption("Past averages, not a forecast. Points are in each ticker's own price units. 'Cases counted' is how many past candles in the bin had "
+                   f"{N_} candles of data after them - small counts are less reliable.")
     st.caption(f"Current {kind.lower()}: {float(r.iloc[-1]):,.4f} → bin {show.loc[cur, 'Bin']}. Data: {tf_}, {len(r)} candles.")
     downloads(show, f"bins_{s}_{tf_}", f"ca_bins_dl_{s}")
 
