@@ -2549,7 +2549,25 @@ def apply_manual(p):
         if "sl" in m:
             p["sl"] = m["sl"]
         if "tgt" in m:
-            p["tgt"], p["tgt_disp"] = m["tgt"], False
+            p["tgt"], p["tgt_disp"] = m["tgt"], bool(m.get("tgt_disp"))
+
+
+def apply_trail(p):
+    """Dynamic trail set from the live panel: SL follows the best price at a fixed distance (never loosens);
+    the target (display only, never exits) follows the best price at a fixed distance."""
+    tr = p.get("trail")
+    if not tr:
+        return
+    s = p["side"]
+    ext = p["hi"] if s == 1 else p["lo"]
+    if tr.get("sl"):
+        cand = ext - s * float(tr["sl"])
+        if p["sl"] is None or s * (cand - p["sl"]) > 0:
+            p["sl"] = float(cand)
+            p["man"] = dict(p.get("man") or {}, sl=p["sl"])
+    if tr.get("tgt"):
+        p["tgt"], p["tgt_disp"] = float(ext + s * float(tr["tgt"])), True
+        p["man"] = dict(p.get("man") or {}, tgt=p["tgt"], tgt_disp=True)
 
 
 def check_exit(p, hi, lo, o=None):
@@ -5453,10 +5471,12 @@ def live_tick(L):
             live_adds(L, cfg, pos, adds, px)
         price_trails(pos, px, px, cfg)
         apply_manual(pos)
+        apply_trail(pos)
         if i >= 1 and X.t[i] != pos["last_bar"]:
             pos["last_bar"] = X.t[i]
             bar_trails(pos, Xl, i, cfg)
             apply_manual(pos)
+            apply_trail(pos)
             why = None if hold else signal_exit(pos, Xl, i, cfg, sig)
             if why:
                 close_position(L, px, why, slot)
@@ -5558,8 +5578,8 @@ def live_patch_js(L, cfg):
           "go(0);})();")
     js += ("(function(){var P=" + json.dumps({"end": end_ms, "off": off, "ltp": float(L["ltp"]), "up": bool(P["c"] >= P["o"]),
                                               "entry": P["entry"], "pnl": (f"{'+' if g_ >= 0 else '-'}\u20b9{abs(g_):,.2f}" if pos else None),
-                                              "win": bool(g_ >= 0), "qty": (int(pos["qty"]) if pos else None)}) + ";"
-           "window.__lvCD={end:P.end,off:P.off,y:P.ltp,up:P.up,entry:P.entry,pnl:P.pnl,win:P.win,qty:P.qty,stamp:Date.now()};"
+                                              "win": bool(g_ >= 0), "pts": (f"{pos_pnl(pos, float(L['ltp']))[1]:+,.2f}" if pos else None), "qty": (int(pos["qty"]) if pos else None)}) + ";"
+           "window.__lvCD={pts:P.pts,end:P.end,off:P.off,y:P.ltp,up:P.up,entry:P.entry,pnl:P.pnl,win:P.win,qty:P.qty,stamp:Date.now()};"
            "if(window.__lvCDT)clearInterval(window.__lvCDT);"
            "window.__lvCDT=setInterval(function(){var c=window.__lvCD;"
            "var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');if(!gd||!gd._fullLayout||!c)return;"
@@ -5577,7 +5597,12 @@ def live_patch_js(L, cfg):
            "if(c.entry!=null&&c.pnl){if(!pb){pb=document.createElement('div');pb.className='lv-pnl';"
            "pb.style.cssText='position:absolute;pointer-events:none;z-index:6;color:#fff;font:700 14px monospace;padding:3px 12px;border-radius:5px;transform:translate(-50%,-50%);box-shadow:0 1px 6px rgba(0,0,0,.5);white-space:nowrap;';gd.appendChild(pb);}"
            "var ey=ya._offset+ya.l2p(c.entry);ey=Math.min(Math.max(ey,ya._offset+12),ya._offset+ya._length-12);"
-           "pb.textContent=c.pnl;pb.style.background=c.win?'#16a34a':'#dc2626';pb.style.display='block';pb.style.top=ey+'px';pb.style.left=(xa._offset+xa._length/2)+'px';}"
+           "if(!pb.__r){pb.__r=[];for(var q=0;q < 2;q++){var dv=document.createElement('div');pb.appendChild(dv);pb.__r.push(dv);}"
+           "pb.__r[0].style.cssText='font-size:12px;font-weight:700;opacity:.95;';pb.__r[1].style.cssText='font-size:16px;font-weight:800;';"
+           "pb.style.textAlign='center';pb.style.lineHeight='1.3';pb.style.padding='4px 14px';pb.style.borderRadius='7px';}"
+           "pb.__r[0].textContent='ENTRY   '+Number(c.entry).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});"
+           "pb.__r[1].textContent=c.pnl+(c.pts?'   ('+c.pts+' pts)':'');"
+           "pb.style.background=c.win?'#16a34a':'#dc2626';pb.style.display='block';pb.style.top=ey+'px';pb.style.left=(xa._offset+xa._length*0.12)+'px';}"
            "else if(pb){pb.style.display='none';}},1000);"
            "window.__lvTQ=" + json.dumps([int(t["qty"]) for t in ((pos.get("tps") or []) if pos else [])]) + ";"
            "if(window.__lvLV)clearInterval(window.__lvLV);"
@@ -5598,7 +5623,7 @@ def live_patch_js(L, cfg):
            "var e0=c.entry;var dpt=e0!=null?s.y0-e0:null;"
            "var risk=null,rew=null;var slS=sh.find(function(z){return z&&z.name==='lv_sl';}),tgS=sh.find(function(z){return z&&z.name==='lv_tgt';});"
            "if(e0!=null&&slS)risk=Math.abs(slS.y0-e0);if(e0!=null&&tgS)rew=Math.abs(tgS.y0-e0);"
-           "var rr=(risk&&rew)?'  |  R:R 1 : '+fm(rew/risk,2):'';"
+           "var rr=(risk&&rew)?'  |  R:R 1:'+String(Math.round(rew/risk*10)/10):'';"
            "el.__r[0].textContent=lab+'   '+fm(s.y0,2);"
            "if(dpt!=null){var sg=dpt >= 0?'+':'-';var ad=Math.abs(dpt);"
            "el.__r[1].textContent=sg+fm(ad,2)+' pts   '+sg+fm(ad/Math.abs(e0)*100,2)+'%';"
@@ -5606,7 +5631,7 @@ def live_patch_js(L, cfg):
            "el.__r[2].textContent=(k==='sl'?'Risk':'Reward')+amt+(ix >= 0?'':rr);"
            "el.__r[2].style.display=(c.qty||rr)?'block':'none';}"
            "el.style.background=k==='sl'?'#c62828':k==='tgt'?'#15803d':'#2e9e6b';el.style.display='block';"
-           "el.style.top=y+'px';el.style.left=(xa._offset+xa._length*(k==='sl'?0.72:k==='tgt'?0.72:0.3))+'px';});"
+           "el.style.top=y+'px';el.style.left=(xa._offset+xa._length*(k==='sl'?0.45:k==='tgt'?0.45:0.73))+'px';});"
            "gd.querySelectorAll('[class^=lv-lv-]').forEach(function(e){var k=e.className.replace('lv-lv-','');if(!seen[k])e.style.display='none';});},500);"
            "function bind(){var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');"
            "if(!gd||!gd.on||gd.__lvBound||!window.Plotly)return;gd.__lvBound=true;"
@@ -5648,20 +5673,31 @@ def cb_live_set(slot, what, val):
             return
         old, pos["sl"] = pos["sl"], val
         pos["man"] = dict(pos.get("man") or {}, sl=val)
+        if (pos.get("trail") or {}).get("sl"):
+            pos["trail"]["sl"] = None
+            ss[f"lv_adj_{slot}_tsl_on"] = False
         logmsg(L, f"SL moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
     elif what == "tgt":
         if not sd * (val - px) > 0:
             ss["_lv_msg"] = (time.time(), "warn", f"Target must be {'above' if sd > 0 else 'below'} the current price {px:,.2f} for this {'long' if sd > 0 else 'short'}.")
             return
         old, pos["tgt"], pos["tgt_disp"] = pos["tgt"], val, False
-        pos["man"] = dict(pos.get("man") or {}, tgt=val)
+        pos["man"] = dict(pos.get("man") or {}, tgt=val, tgt_disp=False)
+        if (pos.get("trail") or {}).get("tgt"):
+            pos["trail"]["tgt"] = None
+            ss[f"lv_adj_{slot}_ttg_on"] = False
         logmsg(L, f"Target moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
     elif what == "tgt_off":
         pos["tgt"] = None
-        pos["man"] = dict(pos.get("man") or {}, tgt=None)
+        pos["man"] = dict(pos.get("man") or {}, tgt=None, tgt_disp=False)
+        if (pos.get("trail") or {}).get("tgt"):
+            pos["trail"]["tgt"] = None
+            ss[f"lv_adj_{slot}_ttg_on"] = False
         logmsg(L, "Target removed")
     elif what == "auto":
         pos.pop("man", None)
+        pos.pop("trail", None)
+        ss[f"lv_adj_{slot}_tsl_on"] = ss[f"lv_adj_{slot}_ttg_on"] = False
         logmsg(L, "SL / target released to the automatic trailing logic")
         ss["_lv_msg"] = (time.time(), "ok", "Automatic SL / target logic resumed.")
         return
@@ -5764,6 +5800,23 @@ def cb_live_manual(side):
     ss["_lv_msg"] = (time.time(), "ok", f"{'BUY' if side > 0 else 'SELL'} {q} at {ltp:,.2f} placed.")
 
 
+def cb_live_trail(slot, kind):
+    """Switch the dynamic trailing of SL ('sl') or target ('tgt', display only) on / off with the typed distance."""
+    ss = st.session_state
+    L = live_state()
+    p = L.get(slot)
+    if not p:
+        return
+    k = f"lv_adj_{slot}"
+    on, dist = bool(ss.get(f"{k}_t{kind}_on")), float(ss.get(f"{k}_t{kind}_d", 0) or 0)
+    tr = p.setdefault("trail", {})
+    tr[kind] = dist if (on and dist > 0) else None
+    if tr[kind]:
+        logmsg(L, f"Dynamic {'SL' if kind == 'sl' else 'target (display only)'} trail ON: {dist:,.2f} points behind / ahead of the best price")
+    else:
+        logmsg(L, f"Dynamic {'SL' if kind == 'sl' else 'target'} trail OFF")
+
+
 def cb_live_drag():
     """A stop-loss / target line was dragged on the chart: the browser wrote 'sl|price|nonce' into the hidden box."""
     ss = st.session_state
@@ -5834,6 +5887,18 @@ def live_scale_ui(L, slot, p, k, ltp, clicked):
     if clicked is not None:
         c.button(f"➕ Target at {clicked:,.2f}", key=k + "_tpc", on_click=cb_live_tp, args=(slot, "add", clicked, ss[k + "_tpq"]), **STRETCH)
     p["be_after_tp"] = st.checkbox("Move SL to entry after a target is hit", value=bool(p.get("be_after_tp")), key=k + "_be_tp")
+    st.markdown("**📐 Dynamic trail**")
+    t1, t2 = st.columns(2)
+    for col, kind, nm in ((t1, "sl", "Trail stop-loss"), (t2, "tgt", "Trail target (display only)")):
+        cur = p.get(kind if kind == "sl" else "tgt")
+        dflt = abs(p["entry"] - cur) if cur is not None else max(ltp * 0.005, 0.05)
+        ss.setdefault(f"{k}_t{kind}_d", float(round(dflt, 2)))
+        ss.setdefault(f"{k}_t{kind}_on", bool((p.get("trail") or {}).get(kind)))
+        col.checkbox(nm, key=f"{k}_t{kind}_on", on_change=cb_live_trail, args=(slot, kind))
+        col.number_input("Distance (points)", key=f"{k}_t{kind}_d", min_value=0.0, format="%.4f", on_change=cb_live_trail, args=(slot, kind),
+                         label_visibility="collapsed")
+    st.caption("SL trail: the stop follows the best price at that distance and never moves back. Target trail is display only - it follows the best "
+               "price but never exits the trade. Dragging or setting that level by hand turns its trail off.")
     st.markdown("**➕ Quantity**")
     ss.setdefault(k + "_q", max(1, int(p.get("qty0", p["qty"]))))
     d, e, f = st.columns([2, 2, 2])
