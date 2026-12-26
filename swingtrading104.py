@@ -2529,16 +2529,39 @@ def pos_pnl(p, price):
     return g, (g / q if q else 0.0)
 
 
+def _sl_lab(p, sl):
+    m = p.get("man")
+    if m and m.get("sl") == sl:
+        return "Manual SL hit"
+    return "Trailing SL hit" if sl != p["init_sl"] else "SL hit"
+
+
+def pos_avg(p):
+    legs = pos_legs(p)
+    q = sum(x[1] for x in legs)
+    return sum(x[0] * x[1] for x in legs) / q if q else float(p["entry"])
+
+
+def apply_manual(p):
+    """Levels the user set by hand (drag / buttons / order panel) stay where they were put: the automatic trailing logic must not move them."""
+    m = p.get("man")
+    if m:
+        if "sl" in m:
+            p["sl"] = m["sl"]
+        if "tgt" in m:
+            p["tgt"], p["tgt_disp"] = m["tgt"], False
+
+
 def check_exit(p, hi, lo, o=None):
     s, sl, tg = p["side"], p["sl"], p["tgt"]
     if s == 1:
         if sl is not None and lo <= sl:
-            return (sl if (o is None or o > sl) else o), ("Trailing SL hit" if sl != p["init_sl"] else "SL hit")
+            return (sl if (o is None or o > sl) else o), _sl_lab(p, sl)
         if tg is not None and not p["tgt_disp"] and hi >= tg:
             return tg, "Target hit"
     else:
         if sl is not None and hi >= sl:
-            return (sl if (o is None or o < sl) else o), ("Trailing SL hit" if sl != p["init_sl"] else "SL hit")
+            return (sl if (o is None or o < sl) else o), _sl_lab(p, sl)
         if tg is not None and not p["tgt_disp"] and lo <= tg:
             return tg, "Target hit"
     gb = p.get("gb")
@@ -4134,7 +4157,7 @@ def brighten(fig):
     return fig
 
 
-def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, max_bars=1500, uirev="x", live=False, click=False):
+def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, max_bars=1500, uirev="x", live=False, click=False, view=None):
     d = df.iloc[-max_bars:]
     off = len(df) - len(d)
     x = d.index.tz_localize(None)
@@ -4158,7 +4181,11 @@ def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, 
                                  marker=dict(symbol="x", size=9, color="#ffffff")))
     nm_ = (lambda n: n) if live else (lambda n: None)          # live chart: named shapes so the browser can move them
     if pos:
-        fig.add_hline(y=pos["entry"], line=dict(color="#4aa3ff", dash="dot"), annotation_text="Entry", name=nm_("lv_entry"))
+        fig.add_hline(y=pos["entry"], line=dict(color="#4aa3ff", dash="solid" if live else "dot", width=2 if live else 1),
+                      annotation_text="Entry", annotation_position="top left", name=nm_("lv_entry"))
+        for j_, t_ in enumerate(pos.get("tps") or []):
+            fig.add_hline(y=t_["px"], line=dict(color="#7be3a1", dash="dashdot", width=1.5), annotation_text=f"T{j_ + 1} ×{t_['qty']}",
+                          annotation_position="top left", name=nm_(f"lv_tp{j_}"))
         if pos["sl"] is not None:
             fig.add_hline(y=pos["sl"], line=dict(color="#ff5252", dash="dash"), annotation_text="SL", name=nm_("lv_sl"), editable=bool(live))
         if pos["tgt"] is not None:
@@ -4178,9 +4205,22 @@ def candle_fig(df, overlays, title, sym, tf, trades=None, pos=None, height=520, 
                                  marker=dict(size=13, color="rgba(0,0,0,0)"),
                                  selected=dict(marker=dict(color="#ffd400", size=9, opacity=1)),
                                  unselected=dict(marker=dict(opacity=0))))
-    fig.update_layout(title=title, template="plotly_dark", height=height, margin=dict(l=10, r=10, t=40, b=10),
+    fig.update_layout(title=title, template="plotly_dark", height=height, margin=dict(l=10, r=(84 if live else 10), t=40, b=10),
                       xaxis_rangeslider_visible=False, uirevision=uirev, legend=dict(orientation="h", y=1.02, x=0),
                       xaxis=dict(rangebreaks=rbreaks(sym, tf)))
+    if live and view and len(d) > 3:                          # zoom to the latest candles so the forming candle is big and readable
+        nb = int(min(max(view, 10), len(d)))
+        w_ = d.iloc[-nb:]
+        lo_, hi_ = float(w_["low"].min()), float(w_["high"].max())
+        rg_ = (hi_ - lo_) or max(abs(hi_) * 0.001, 1.0)
+        lv_ = [pos["entry"], pos["sl"], pos["tgt"]] + [t_["px"] for t_ in (pos.get("tps") or [])] if pos else []
+        for v_ in lv_:
+            if v_ is not None and lo_ - rg_ <= v_ <= hi_ + rg_:
+                lo_, hi_ = min(lo_, v_), max(hi_, v_)
+        pad_ = (hi_ - lo_) * 0.08
+        step_ = pd.Series(x).diff().median()
+        fig.update_xaxes(range=[str(x[-nb]), str(x[-1] + step_ * 6)])
+        fig.update_yaxes(range=[lo_ - pad_, hi_ + pad_])
     return brighten(fig)
 
 
@@ -5256,6 +5296,55 @@ def live_enter(L, cfg, X, side, ltp, i_sig, slot="pos", leg=None):
         logmsg(L, m)
 
 
+def partial_close(L, slot, qty, price, reason):
+    """Exit part of the open quantity (partial target / manual reduce). The rest stays open at the average entry."""
+    cfg, p = L["cfg"], L.get(slot)
+    if not p or cfg is None:
+        return
+    qty = int(qty)
+    if qty >= p["qty"]:
+        close_position(L, price, reason, slot)
+        return
+    if qty <= 0:
+        return
+    avg = pos_avg(p)
+    cp = copy.deepcopy(p)
+    cp.update(entry=avg, qty=qty, qty0=qty, adds=[])
+    if cfg["dhan_orders"] and p.get("order"):
+        res = dhan_order_leg(cfg, p.get("oside", p["side"]), price, False, info=p["order"], qty=qty)
+        L["order_log"].append({"when": fmt_ts(pd.Timestamp.now(tz=IST)), "leg": "PARTIAL EXIT", **{k: res.get(k) for k in ("ok", "resp")}})
+    now = pd.Timestamp.now(tz=IST)
+    rec = make_record(cfg, cp, price, now, reason)
+    rec.update({"Ticker": cfg["sym"], "Timeframe": cfg["tf"], "Strategy": cfg["strategy"], "Leg": "",
+                "Duration": str(now - pd.Timestamp(p["t_entry"])).split(".")[0]})
+    rec["Entry Time (IST)"] = fmt_ts(p["t_entry"])
+    rec["Duration (s)"] = round(mkt_seconds(p["t_entry"], now, cfg["sym"]), 1)
+    L["trades"].append(rec)
+    rem = p["qty"] - qty
+    p.update(entry=avg, qty=rem, qty0=rem, adds=[])
+    logmsg(L, f"PARTIAL EXIT {qty} @ {price:.4f} ({reason}) net={rec['Net PnL']}  | {rem} still open")
+    alert_push("target", f"{cfg['sym']} {reason}: {qty} exited @ {rec['Exit Price']} (net {rec['Net PnL']}), {rem} open")
+    for m in notify(cfg, f"PARTIAL EXIT {cfg['sym']} - {reason}", f"qty {qty} exit {rec['Exit Price']} net PnL {rec['Net PnL']} remaining {rem}"):
+        logmsg(L, m)
+
+
+def live_tps(L, cfg, slot, pos, px):
+    tps = pos.get("tps") or []
+    if not tps or pos.get("leg"):
+        return
+    hit = sorted([t for t in tps if pos["side"] * (px - t["px"]) >= 0], key=lambda t: pos["side"] * t["px"])
+    for t in hit:
+        if L.get(slot) is None:
+            break
+        tps.remove(t)
+        partial_close(L, slot, min(int(t["qty"]), L[slot]["qty"]), t["px"], f"Target {t.get('n', '')} hit".replace("  ", " "))
+        q = L.get(slot)
+        if q and pos.get("be_after_tp") and q["side"] * (q["entry"] - (q["sl"] if q["sl"] is not None else -1e18 * q["side"])) > 0:
+            q["sl"] = float(q["entry"])
+            q["man"] = dict(q.get("man") or {}, sl=q["sl"])
+            logmsg(L, f"SL moved to entry {q['entry']:.4f} after target")
+
+
 def live_adds(L, cfg, pos, adds, ltp):
     apply_adds(pos, adds)
     for px, q in adds:
@@ -5356,13 +5445,18 @@ def live_tick(L):
         if (not pos.get("leg")) and session_rule(cfg, tf) and now_.weekday() < 5 and now_.strftime("%H:%M") >= "15:29":
             close_position(L, px, "Session close square-off", slot)
             continue
+        live_tps(L, cfg, slot, pos, px)                       # partial targets (T1, T2 ...)
+        if L[slot] is None:
+            continue
         adds = scale_adds(pos, cfg, px, px, None, fill=px)
         if adds:
             live_adds(L, cfg, pos, adds, px)
         price_trails(pos, px, px, cfg)
+        apply_manual(pos)
         if i >= 1 and X.t[i] != pos["last_bar"]:
             pos["last_bar"] = X.t[i]
             bar_trails(pos, Xl, i, cfg)
+            apply_manual(pos)
             why = None if hold else signal_exit(pos, Xl, i, cfg, sig)
             if why:
                 close_position(L, px, why, slot)
@@ -5374,7 +5468,7 @@ def live_tick(L):
             st_open(L, cfg, X, ltp, pd.Timestamp.now(tz=IST))
             live_enter(L, cfg, X, 1, ltp, i, "pos", leg="CE")
             live_enter(L, cfg, X, 1, ltp, i, "pos2", leg="PE")
-    elif L["pos"] is None:
+    elif L["pos"] is None and not st.session_state.get("lv_manual_only"):
         if cfg["strategy"] in IMMEDIATE:
             side = immediate_live(L, cfg, X, ltp)
             if side:
@@ -5413,7 +5507,7 @@ def live_sig(L):
     when it changes (new candle, position opened / closed, SL or target added / removed, quantity added) the chart is redrawn once."""
     v = L.get("view")
     t = str(v["df"].index[-1]) if v else ""
-    ps = tuple((s_, p["qty"], len(p["adds"]), p["sl"] is None, p["tgt"] is None, round(float(p["entry"]), 6))
+    ps = tuple((s_, p["qty"], len(p["adds"]), p["sl"] is None, p["tgt"] is None, round(float(p["entry"]), 6), tuple(round(t["px"], 6) for t in p.get("tps", [])))
                for s_, p in (("pos", L["pos"]), ("pos2", L.get("pos2"))) if p)
     return (t, ps)
 
@@ -5433,8 +5527,9 @@ def live_patch_js(L, cfg):
     tfs = TF_MIN.get(cfg["tf"], 1) * 60 if cfg else 0
     off = d.index[-1].utcoffset().total_seconds() if getattr(d.index[-1], "tzinfo", None) else 19800
     end_ms = (int((t - pd.Timestamp("1970-01-01")).total_seconds()) + tfs) * 1000 if 0 < tfs < 86400 else None
+    g_ = pos_pnl(pos, float(L["ltp"]))[0] if pos else 0.0
     P = {"end": end_ms, "off": off, "t": t.strftime("%Y-%m-%dT%H:%M:%S"), "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]), "c": float(r["close"]),
-         "ltp": float(L["ltp"]), "entry": (float(pos["entry"]) if pos else None), "sl": (float(pos["sl"]) if pos and pos["sl"] is not None else None),
+         "ltp": float(L["ltp"]), "entry": (float(pos_avg(pos)) if pos else None), "sl": (float(pos["sl"]) if pos and pos["sl"] is not None else None),
          "tgt": (float(pos["tgt"]) if pos and pos["tgt"] is not None else None)}
     js = ("(function(){var P=" + json.dumps(P) + ";var U=" + json.dumps(PLOTLY_JS_URL) + ";"
           "function norm(x){return String(x instanceof Date?x.toISOString():x).replace(' ','T').slice(0,19);}"
@@ -5461,20 +5556,29 @@ def live_patch_js(L, cfg):
           "if(n < 200)setTimeout(function(){go(n+1)},150);return;}"
           "try{apply(Pl,gd);}catch(e){}}"
           "go(0);})();")
-    js += ("(function(){var P=" + json.dumps({"end": end_ms, "off": off, "ltp": float(L["ltp"])}) + ";"
-           "window.__lvCD={end:P.end,off:P.off,y:P.ltp,stamp:Date.now()};"
-           "if(!window.__lvCDT){window.__lvCDT=setInterval(function(){var c=window.__lvCD;"
+    js += ("(function(){var P=" + json.dumps({"end": end_ms, "off": off, "ltp": float(L["ltp"]), "up": bool(P["c"] >= P["o"]),
+                                              "entry": P["entry"], "pnl": (f"{'+' if g_ >= 0 else '-'}\u20b9{abs(g_):,.2f}" if pos else None),
+                                              "win": bool(g_ >= 0)}) + ";"
+           "window.__lvCD={end:P.end,off:P.off,y:P.ltp,up:P.up,entry:P.entry,pnl:P.pnl,win:P.win,stamp:Date.now()};"
+           "if(window.__lvCDT)clearInterval(window.__lvCDT);"
+           "window.__lvCDT=setInterval(function(){var c=window.__lvCD;"
            "var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');if(!gd||!gd._fullLayout||!c)return;"
-           "var el=gd.querySelector('.lv-cd');"
-           "if(!c.end||Date.now()-c.stamp > 9000){if(el)el.style.display='none';return;}"
-           "if(!el){el=document.createElement('div');el.className='lv-cd';"
-           "el.style.cssText='position:absolute;pointer-events:none;z-index:5;background:rgba(60,60,70,0.85);color:#fff;font:600 11px monospace;padding:1px 5px;border-radius:3px;';gd.appendChild(el);}"
-           "var rem=Math.max(0,Math.floor((c.end-(Date.now()+c.off*1000))/1000));"
+           "var tg=gd.querySelector('.lv-tag'),pb=gd.querySelector('.lv-pnl');var stale=Date.now()-c.stamp > 9000;"
+           "if(stale){if(tg)tg.style.display='none';if(pb)pb.style.display='none';return;}"
+           "var ya=gd._fullLayout.yaxis,xa=gd._fullLayout.xaxis;"
+           "if(!tg){tg=document.createElement('div');tg.className='lv-tag';"
+           "tg.style.cssText='position:absolute;pointer-events:none;z-index:6;color:#fff;font:700 13px monospace;padding:3px 7px;border-radius:3px;text-align:center;min-width:68px;line-height:1.3;white-space:pre;transform:translateY(-50%);';gd.appendChild(tg);}"
+           "var tx='';if(c.end){var rem=Math.max(0,Math.floor((c.end-(Date.now()+c.off*1000))/1000));"
            "var h=Math.floor(rem/3600),m=Math.floor((rem%3600)/60),s=rem%60;"
-           "var tx=(h>0?h+':':'')+('0'+m).slice(-2)+':'+('0'+s).slice(-2);"
-           "var ya=gd._fullLayout.yaxis,xa=gd._fullLayout.xaxis;var y=ya._offset+ya.l2p(c.y);"
-           "y=Math.min(Math.max(y,ya._offset),ya._offset+ya._length-16);"
-           "el.textContent=tx;el.style.display='block';el.style.top=(y+3)+'px';el.style.left=(xa._offset+xa._length-el.offsetWidth-4)+'px';},1000);}"
+           "tx=(h>0?h+':':'')+('0'+m).slice(-2)+':'+('0'+s).slice(-2);}"
+           "var y=ya._offset+ya.l2p(c.y);y=Math.min(Math.max(y,ya._offset+16),ya._offset+ya._length-16);"
+           "tg.textContent=Number(c.y).toFixed(2)+(tx?String.fromCharCode(10)+tx:'');"
+           "tg.style.background=c.up?'#26a69a':'#ef5350';tg.style.display='block';tg.style.top=y+'px';tg.style.left=(xa._offset+xa._length+3)+'px';"
+           "if(c.entry!=null&&c.pnl){if(!pb){pb=document.createElement('div');pb.className='lv-pnl';"
+           "pb.style.cssText='position:absolute;pointer-events:none;z-index:6;color:#fff;font:700 14px monospace;padding:3px 12px;border-radius:5px;transform:translate(-50%,-50%);box-shadow:0 1px 6px rgba(0,0,0,.5);white-space:nowrap;';gd.appendChild(pb);}"
+           "var ey=ya._offset+ya.l2p(c.entry);ey=Math.min(Math.max(ey,ya._offset+12),ya._offset+ya._length-12);"
+           "pb.textContent=c.pnl;pb.style.background=c.win?'#16a34a':'#dc2626';pb.style.display='block';pb.style.top=ey+'px';pb.style.left=(xa._offset+xa._length/2)+'px';}"
+           "else if(pb){pb.style.display='none';}},1000);"
            "function bind(){var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');"
            "if(!gd||!gd.on||gd.__lvBound||!window.Plotly)return;gd.__lvBound=true;"
            "gd.addEventListener('mousedown',function(){window.__lvDown=true;});document.addEventListener('mouseup',function(){if(window.__lvDown){window.__lvDown=false;window.__lvDrag=Date.now();}});"
@@ -5514,18 +5618,121 @@ def cb_live_set(slot, what, val):
             ss["_lv_msg"] = (time.time(), "warn", f"Stop-loss must be {'below' if sd > 0 else 'above'} the current price {px:,.2f} for this {'long' if sd > 0 else 'short'}.")
             return
         old, pos["sl"] = pos["sl"], val
+        pos["man"] = dict(pos.get("man") or {}, sl=val)
         logmsg(L, f"SL moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
     elif what == "tgt":
         if not sd * (val - px) > 0:
             ss["_lv_msg"] = (time.time(), "warn", f"Target must be {'above' if sd > 0 else 'below'} the current price {px:,.2f} for this {'long' if sd > 0 else 'short'}.")
             return
         old, pos["tgt"], pos["tgt_disp"] = pos["tgt"], val, False
+        pos["man"] = dict(pos.get("man") or {}, tgt=val)
         logmsg(L, f"Target moved {'-' if old is None else f'{old:,.2f}'} → {val:,.2f}" + (f" ({pos['leg']})" if pos.get("leg") else ""))
     elif what == "tgt_off":
         pos["tgt"] = None
+        pos["man"] = dict(pos.get("man") or {}, tgt=None)
         logmsg(L, "Target removed")
+    elif what == "auto":
+        pos.pop("man", None)
+        logmsg(L, "SL / target released to the automatic trailing logic")
+        ss["_lv_msg"] = (time.time(), "ok", "Automatic SL / target logic resumed.")
+        return
     ss["_lv_msg"] = (time.time(), "ok", "Updated: " + ("stop-loss" if what == "sl" else "target") + (f" = {val:,.2f}" if what != "tgt_off" else " removed"))
     L["_click"] = None
+
+
+def cb_live_tp(slot, op, a=0.0, b=0):
+    """Partial targets: op 'add' (price a, qty b) or 'del' (index a)."""
+    ss = st.session_state
+    L = live_state()
+    pos = L.get(slot)
+    if not pos or L.get("ltp") is None:
+        return
+    if op == "add":
+        px, q = float(a), int(b)
+        if not pos["side"] * (px - L["ltp"]) > 0:
+            ss["_lv_msg"] = (time.time(), "warn", f"A target must be {'above' if pos['side'] > 0 else 'below'} the current price {L['ltp']:,.2f}.")
+            return
+        used = sum(t["qty"] for t in pos.get("tps", []))
+        if q <= 0 or used + q > pos["qty"]:
+            ss["_lv_msg"] = (time.time(), "warn", f"Target quantity must be 1 to {pos['qty'] - used} (open quantity {pos['qty']}, already placed on targets {used}).")
+            return
+        tps = pos.setdefault("tps", [])
+        tps.append({"px": px, "qty": q})
+        tps.sort(key=lambda t: pos["side"] * t["px"])
+        for k, t in enumerate(tps):
+            t["n"] = k + 1
+        logmsg(L, f"Target T{len(tps)} added @ {px:,.2f} for qty {q}")
+        ss["_lv_msg"] = (time.time(), "ok", f"Target added: {px:,.2f} × {q}")
+    elif op == "del":
+        tps = pos.get("tps", [])
+        if 0 <= int(a) < len(tps):
+            t = tps.pop(int(a))
+            for k, t2 in enumerate(tps):
+                t2["n"] = k + 1
+            logmsg(L, f"Target removed @ {t['px']:,.2f}")
+    L["_click"] = None
+
+
+def cb_live_qty(slot, op, q):
+    """Add quantity at market (scale in) or exit part of the quantity at market."""
+    ss = st.session_state
+    L = live_state()
+    cfg, pos = L.get("cfg"), L.get(slot)
+    q = int(q)
+    if not pos or cfg is None or L.get("ltp") is None or q <= 0:
+        return
+    ltp = float(L["ltp"])
+    if op == "add":
+        live_adds(L, cfg, pos, [(ltp, q)], ltp)
+        ss["_lv_msg"] = (time.time(), "ok", f"Added {q} at {ltp:,.2f}. Total quantity {pos['qty']}, average entry {pos_avg(pos):,.2f}.")
+    else:
+        if q >= pos["qty"]:
+            ss["_lv_msg"] = (time.time(), "warn", f"Open quantity is {pos['qty']}: use Square off to exit everything.")
+            return
+        partial_close(L, slot, q, ltp, "Manual partial exit")
+        ss["_lv_msg"] = (time.time(), "ok", f"Exited {q} at {ltp:,.2f}.")
+
+
+def cb_live_manual(side):
+    """Place a buy / sell right now with the stop-loss, target(s) and quantity typed in the order panel."""
+    ss = st.session_state
+    L = live_state()
+    cfg = L.get("cfg")
+    if not L["running"] or cfg is None or L.get("view") is None or L.get("ltp") is None:
+        ss["_lv_msg"] = (time.time(), "warn", "Start the live engine first (it provides the live price).")
+        return
+    if L["pos"]:
+        ss["_lv_msg"] = (time.time(), "warn", "A position is already open.")
+        return
+    q = int(ss.get("lv_m_qty", cfg["qty"]))
+    ltp = float(L["ltp"])
+    sl_p, tg_p = float(ss.get("lv_m_sl", 0)), float(ss.get("lv_m_tg", 0))
+    tps = []
+    for k in (1, 2, 3):
+        pt, qq = float(ss.get(f"lv_m_tp{k}", 0)), int(ss.get(f"lv_m_tq{k}", 0))
+        if pt > 0 and qq > 0:
+            tps.append({"px": ltp + side * pt, "qty": qq})
+    if q <= 0 or sum(t["qty"] for t in tps) > q:
+        ss["_lv_msg"] = (time.time(), "warn", "Check the quantities: the partial-target quantities cannot exceed the order quantity.")
+        return
+    X = Ctx(L["view"]["df"], cfg["tf"], cfg["swing_k"])
+    c2 = copy.deepcopy(cfg)
+    c2["qty"] = q
+    if c2.get("dhan_orders"):
+        c2["dhan"]["qty"] = q
+    live_enter(L, c2, X, side, ltp, max(X.n - 2, 0))
+    pos = L["pos"]
+    if not pos:
+        ss["_lv_msg"] = (time.time(), "warn", "Order could not be placed (see the activity log).")
+        return
+    pos["entry"] = ltp
+    sl = ltp - side * sl_p if sl_p > 0 else None
+    tg = ltp + side * tg_p if tg_p > 0 else None
+    pos.update(sl=sl, init_sl=sl, tgt=tg, init_tgt=tg, tgt_disp=False, man={"sl": sl, "tgt": tg}, qty=q, qty0=q, tps=[], be_after_tp=bool(ss.get("lv_m_be")))
+    for k, t in enumerate(sorted(tps, key=lambda t: side * t["px"])):
+        t["n"] = k + 1
+        pos["tps"].append(t)
+    ss["_lv_msg"] = (time.time(), "ok", f"{'BUY' if side > 0 else 'SELL'} {q} at {ltp:,.2f} placed.")
 
 
 def cb_live_drag():
@@ -5545,6 +5752,68 @@ def cb_live_drag():
 def live_click_level():
     """Price level of the latest (unused) click on the live chart, remembered between the 2-second refreshes."""
     return live_state().get("_click")
+
+
+def live_order_ui(L, cfg, ltp):
+    """Buy / sell right now with stop-loss, target(s) and quantity set BEFORE entering (like a broker order ticket)."""
+    ss = st.session_state
+    with st.expander("🛒 Place order now (set SL / targets before entering)", expanded=True):
+        msg = ss.get("_lv_msg")
+        if msg and time.time() - msg[0] < 10:
+            (st.success if msg[1] == "ok" else st.warning)(msg[2])
+        if not L["running"]:
+            st.info("Press **Start** first: the live engine provides the live price. Tick *Manual mode* below if you do not want the strategy to enter by itself.")
+            return
+        st.caption("Distances are in price points from the live price. 0 = none. Entry is at the current live price. "
+                   + ("⚠️ Dhan orders are ON: this sends a real order." if cfg and cfg.get("dhan_orders") else "Paper mode: no broker order is sent."))
+        for k_, v_ in (("lv_m_qty", int(cfg["qty"])), ("lv_m_sl", float(cfg.get("sl_pts", 0) or 0)), ("lv_m_tg", 0.0)):
+            ss.setdefault(k_, v_)
+        a, b, c = st.columns(3)
+        a.number_input("Quantity", min_value=1, step=1, key="lv_m_qty")
+        b.number_input("Stop-loss distance (points)", min_value=0.0, format="%.4f", key="lv_m_sl")
+        c.number_input("Final target distance (points)", min_value=0.0, format="%.4f", key="lv_m_tg")
+        st.caption("Optional partial targets: a part of the quantity exits at each target; the final target / SL handle what is left.")
+        for k in (1, 2, 3):
+            ss.setdefault(f"lv_m_tp{k}", 0.0)
+            ss.setdefault(f"lv_m_tq{k}", 0)
+            x, y, _ = st.columns([1, 1, 1])
+            x.number_input(f"Target {k} distance (points)", min_value=0.0, format="%.4f", key=f"lv_m_tp{k}")
+            y.number_input(f"Target {k} quantity", min_value=0, step=1, key=f"lv_m_tq{k}")
+        st.checkbox("Move SL to entry once a partial target is hit", key="lv_m_be")
+        r = st.columns(2)
+        r[0].button("🟢 BUY / LONG", key="lv_m_buy", on_click=cb_live_manual, args=(1,), type="primary", **STRETCH)
+        r[1].button("🔴 SELL / SHORT", key="lv_m_sell", on_click=cb_live_manual, args=(-1,), **STRETCH)
+
+
+def live_scale_ui(L, slot, p, k, ltp, clicked):
+    """Multiple targets + add / reduce quantity while the trade is open."""
+    ss = st.session_state
+    st.markdown("**🎯 Targets (partial exits)**")
+    tps = p.get("tps") or []
+    if not tps:
+        st.caption("No partial targets. Add as many as you like; each exits its quantity when the price touches it.")
+    for j, t in enumerate(tps):
+        c1, c2 = st.columns([5, 1])
+        c1.markdown(f"T{j + 1} · `{t['px']:,.2f}` · exit `{t['qty']}`")
+        c2.button("✖", key=f"{k}_tpd{j}_{t['px']:.2f}", on_click=cb_live_tp, args=(slot, "del", j))
+    ss.setdefault(k + "_tpx", float(round(ltp + p["side"] * max(ltp * 0.003, 0.05), 2)))
+    ss.setdefault(k + "_tpq", max(1, int(p["qty"]) // 2))
+    a, b, c = st.columns([2, 2, 2])
+    a.number_input("Target price", key=k + "_tpx", format="%.4f")
+    b.number_input("Quantity to exit", key=k + "_tpq", min_value=1, step=1)
+    c.button("➕ Add target", key=k + "_tpa", on_click=cb_live_tp, args=(slot, "add", ss[k + "_tpx"], ss[k + "_tpq"]), **STRETCH)
+    if clicked is not None:
+        c.button(f"➕ Target at {clicked:,.2f}", key=k + "_tpc", on_click=cb_live_tp, args=(slot, "add", clicked, ss[k + "_tpq"]), **STRETCH)
+    p["be_after_tp"] = st.checkbox("Move SL to entry after a target is hit", value=bool(p.get("be_after_tp")), key=k + "_be_tp")
+    st.markdown("**➕ Quantity**")
+    ss.setdefault(k + "_q", max(1, int(p.get("qty0", p["qty"]))))
+    d, e, f = st.columns([2, 2, 2])
+    d.number_input("Quantity", key=k + "_q", min_value=1, step=1)
+    e.button("➕ Add at market", key=k + "_qa", on_click=cb_live_qty, args=(slot, "add", ss[k + "_q"]), **STRETCH)
+    f.button("➖ Exit part at market", key=k + "_qr", on_click=cb_live_qty, args=(slot, "red", ss[k + "_q"]), **STRETCH)
+    st.caption(f"Open quantity {p['qty']} · average entry {pos_avg(p):,.2f}")
+    if p.get("man"):
+        st.button("🔓 Resume automatic SL / target logic", key=k + "_auto", on_click=cb_live_set, args=(slot, "auto", 0))
 
 
 def live_adjust_ui(L, poss, ltp):
@@ -5597,6 +5866,8 @@ def live_adjust_ui(L, poss, ltp):
                 q = st.columns(2)
                 q[0].button(f"Set SL here ({clicked:,.2f})", key=k + "_csl", on_click=cb_live_set, args=(slot, "sl", clicked), **STRETCH)
                 q[1].button(f"Set target here ({clicked:,.2f})", key=k + "_ctg", on_click=cb_live_set, args=(slot, "tgt", clicked), **STRETCH)
+            if not p.get("leg"):
+                live_scale_ui(L, slot, p, k, ltp, clicked)
 
 
 def live_chart_block(L, cfg):
@@ -5607,8 +5878,14 @@ def live_chart_block(L, cfg):
         return
     is_st = cfg["strategy"] == STRADDLE
     pos = None if is_st else (L["pos"] or L.get("pos2"))
-    ev = plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=pos, height=520, uirev="live",
-                         live=True, click=bool(pos)),
+    c_ = st.columns([2, 2, 3])
+    nbars = c_[0].slider("Candles shown", 20, 300, 80, key="lv_nbars")
+    follow = c_[1].checkbox("Follow latest candle", value=True, key="lv_follow", help="Each new candle re-centres the chart on the latest candles. "
+                            "Untick to keep your own zoom / pan.")
+    pv = dict(pos, entry=pos_avg(pos)) if pos else None
+    ev = plot(candle_fig(v["df"], v["ov"], f"{cfg['sym']} ({cfg['tf']})", cfg["sym"], cfg["tf"], pos=pv, height=560,
+                         uirev=(f"live-{v['df'].index[-1]}-{nbars}" if follow else "live-fixed"),
+                         live=True, click=bool(pos), view=nbars),
               "live_chart", ns="lv_", sym=cfg["sym"], df=v["df"], tf=cfg["tf"], k=cfg.get("swing_k"), on_select=bool(pos), drag_lines=bool(pos))
     try:
         pts = ev.selection.points if ev is not None else []
@@ -5752,6 +6029,8 @@ def live_panel():
                    f"≥{REQUEST_DELAY}s between data requests")
     if poss:
         live_adjust_ui(L, poss, ltp)
+    elif not is_st:
+        live_order_ui(L, cfg, ltp)
     if poss and not is_st:
         st.html("<style>.st-key-lv_drag{position:absolute;left:-9999px;height:0;overflow:hidden;}</style>")
         st.text_input("lv_drag", key="lv_drag", on_change=cb_live_drag, label_visibility="collapsed")
@@ -5772,6 +6051,7 @@ def tab_live(cfg):
     c1.button("▶ Start", type="primary", on_click=cb_start, args=(cfg,), disabled=L["running"] or bool(bad), key="lv_start")
     c2.button("⏹ Stop (square off & stop)", on_click=cb_stop, disabled=not L["running"], key="lv_stop")
     c3.button("✖ Manual square-off", on_click=cb_square, disabled=not (L["running"] and live_positions(L)), key="lv_sq")
+    st.checkbox("🖐 Manual mode: the strategy will not open trades by itself (use the order ticket below the chart summary)", key="lv_manual_only")
     if cfg["dhan_orders"]:
         with st.expander("Dhan security ids (verify before trading)", expanded=True):
             if st.button("Resolve security ids now", key="lv_resolve"):
