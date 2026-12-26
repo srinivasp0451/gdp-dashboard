@@ -5526,7 +5526,8 @@ def live_sig(L):
     """Structure of the live chart. While it is unchanged only the forming candle and the level lines are patched in the browser;
     when it changes (new candle, position opened / closed, SL or target added / removed, quantity added) the chart is redrawn once."""
     v = L.get("view")
-    t = str(v["df"].index[-1]) if v else ""
+    tf_s = max(TF_MIN.get((L.get("cfg") or {}).get("tf"), 1), 1) * 60
+    t = str(int(pd.Timestamp(v["df"].index[-1]).timestamp() // (tf_s * 60))) if v else ""   # new candles are appended in the browser; full resync every 60 candles
     ps = tuple((s_, p["qty"], len(p["adds"]), p["sl"] is None, p["tgt"] is None, round(float(p["entry"]), 6), tuple(round(t["px"], 6) for t in p.get("tps", [])))
                for s_, p in (("pos", L["pos"]), ("pos2", L.get("pos2"))) if p)
     return (t, ps)
@@ -5550,17 +5551,40 @@ def live_patch_js(L, cfg):
     g_ = pos_pnl(pos, float(L["ltp"]))[0] if pos else 0.0
     P = {"end": end_ms, "off": off, "t": t.strftime("%Y-%m-%dT%H:%M:%S"), "o": float(r["open"]), "h": float(r["high"]), "l": float(r["low"]), "c": float(r["close"]),
          "ltp": float(L["ltp"]), "entry": (float(pos_avg(pos)) if pos else None), "sl": (float(pos["sl"]) if pos and pos["sl"] is not None else None),
-         "tgt": (float(pos["tgt"]) if pos and pos["tgt"] is not None else None)}
+         "tgt": (float(pos["tgt"]) if pos and pos["tgt"] is not None else None),
+         "tfs": tfs, "nb": int(st.session_state.get("lv_nbars", 80)), "follow": bool(st.session_state.get("lv_follow", True))}
+    ov_ = {}
+    nmax_ = min(len(d), 1500)
+    for nm_, arr_ in (v.get("ov") or {}).items():
+        a_ = np.asarray(arr_, float)
+        if len(a_) == len(d):                                   # same rule as candle_fig: only full-length overlays are drawn
+            ov_[nm_] = None if not np.isfinite(a_[-1]) else float(a_[-1])
+    P["ov"] = ov_
     js = ("(function(){var P=" + json.dumps(P) + ";var U=" + json.dumps(PLOTLY_JS_URL) + ";"
           "function norm(x){return String(x instanceof Date?x.toISOString():x).replace(' ','T').slice(0,19);}"
           "function apply(Pl,gd){var tr=gd.data&&gd.data[0];if(!tr||tr.type!=='candlestick'||!tr.x||!tr.x.length)return;"
-          "if(window.__lvDown||Date.now()-(window.__lvDrag||0) < 2500)return;var n=tr.x.length-1;if(norm(tr.x[n])!==P.t)return;"
+          "if(window.__lvDown||Date.now()-(window.__lvDrag||0) < 2500)return;var n=tr.x.length-1;var lt=norm(tr.x[n]);"
           "function dec(a){if(a&&a.bdata){var b=atob(a.bdata),u=new Uint8Array(b.length);for(var i=0;i < b.length;i++)u[i]=b.charCodeAt(i);"
           "var T={f8:Float64Array,f4:Float32Array,i4:Int32Array,i2:Int16Array,i1:Int8Array,u1:Uint8Array,u2:Uint16Array,u4:Uint32Array}[a.dtype]||Float64Array;"
           "return Array.from(new T(u.buffer));}return a;}"
           "['open','high','low','close'].forEach(function(k){tr[k]=dec(tr[k]);});"
+          "var ovt=[];gd.data.forEach(function(t,j){if(j > 0&&t.type!=='candlestick'&&t.mode==='lines'&&P.ov&&P.ov[t.name]!==undefined&&t.x&&t.x.length===tr.x.length){t.y=dec(t.y);ovt.push(t);}});"
+          "var rel={};"
+          "if(P.t > lt){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(P.t);tr.open.push(P.o);tr.high.push(P.h);tr.low.push(P.l);tr.close.push(P.c);"
+          "ovt.forEach(function(t){t.x=Array.prototype.slice.call(t.x);t.y=Array.prototype.slice.call(t.y);t.x.push(P.t);t.y.push(P.ov[t.name]);});"
+          "n=tr.x.length-1;"
+          "if(P.follow){var nb=Math.min(P.nb,tr.x.length);var en=new Date(Date.parse(P.t+'Z')+6*P.tfs*1000).toISOString().slice(0,19);"
+          "rel['xaxis.range']=[tr.x[tr.x.length-nb],en];"
+          "var lo=1e18,hi=-1e18;for(var q=tr.x.length-nb;q < tr.x.length;q++){lo=Math.min(lo,tr.low[q]);hi=Math.max(hi,tr.high[q]);}"
+          "var rg=(hi-lo)||1;[P.entry,P.sl,P.tgt].forEach(function(v){if(v!=null&&v >= lo-rg&&v <= hi+rg){lo=Math.min(lo,v);hi=Math.max(hi,v);}});"
+          "rel['yaxis.range']=[lo-(hi-lo)*0.08,hi+(hi-lo)*0.08];}}"
+          "else if(P.t!==lt){return;}"
           "tr.open[n]=P.o;tr.high[n]=Math.max(P.h,P.o,P.c);tr.low[n]=Math.min(P.l,P.o,P.c);tr.close[n]=P.c;"
-          "var rel={},sh=gd.layout.shapes||[],an=gd.layout.annotations||[],lab={lv_entry:'Entry',lv_sl:'SL',lv_tgt:'Target',lv_ltp:'LTP'};"
+          "ovt.forEach(function(t){if(P.ov[t.name]!=null)t.y[n]=P.ov[t.name];});"
+          "var yr=gd._fullLayout&&gd._fullLayout.yaxis&&gd._fullLayout.yaxis.range;"
+          "if(!rel['yaxis.range']&&yr&&gd._fullLayout.yaxis.autorange===false){var lo2=Math.min(P.l,P.c,P.o),hi2=Math.max(P.h,P.c,P.o),pd=(yr[1]-yr[0])*0.06;"
+          "if(hi2 > yr[1]||lo2 < yr[0])rel['yaxis.range']=[Math.min(yr[0],lo2-pd),Math.max(yr[1],hi2+pd)];}"
+          "var sh=gd.layout.shapes||[],an=gd.layout.annotations||[],lab={lv_entry:'Entry',lv_sl:'SL',lv_tgt:'Target',lv_ltp:'LTP'};"
           "var val={lv_entry:P.entry,lv_sl:P.sl,lv_tgt:P.tgt,lv_ltp:P.ltp};"
           "sh.forEach(function(s,i){if(s&&s.name&&val[s.name]!=null){rel['shapes['+i+'].y0']=val[s.name];rel['shapes['+i+'].y1']=val[s.name];"
           "}});"
@@ -5635,10 +5659,10 @@ def live_patch_js(L, cfg):
            "gd.querySelectorAll('[class^=lv-lv-]').forEach(function(e){var k=e.className.replace('lv-lv-','');if(!seen[k])e.style.display='none';});},500);"
            "function bind(){var gd=document.querySelector('.st-key-live_chart .js-plotly-plot');"
            "if(!gd||!gd.on||gd.__lvBound||!window.Plotly)return;gd.__lvBound=true;"
-           "gd.addEventListener('mousedown',function(){window.__lvDown=true;});document.addEventListener('mouseup',function(){if(window.__lvDown){window.__lvDown=false;window.__lvDrag=Date.now();}});"
-           "gd.on('plotly_relayout',function(ev){var sh=gd.layout.shapes||[];var fix={},send=null;"
+           "gd.addEventListener('mousedown',function(){window.__lvDown=true;window.__lvMouse=Date.now();});document.addEventListener('mouseup',function(){window.__lvMouse=Date.now();if(window.__lvDown){window.__lvDown=false;window.__lvDrag=Date.now();}});"
+           "gd.on('plotly_relayout',function(ev){if(Date.now()-(window.__lvMouse||0) > 1200)return;var sh=gd.layout.shapes||[];var fix={},send=null;"
            "for(var k in ev){var m=k.match(/^shapes\\[(\\d+)\\]\\.y0$/);if(!m)continue;var i=+m[1],nm=sh[i]&&sh[i].name;"
-           "if((nm==='lv_sl'||nm==='lv_tgt')&&ev['shapes['+i+'].x0']!==undefined&&ev['shapes['+i+'].x0']!==0){var y=ev[k];fix['shapes['+i+'].x0']=0;fix['shapes['+i+'].x1']=1;fix['shapes['+i+'].y0']=y;fix['shapes['+i+'].y1']=y;"
+           "if((nm==='lv_sl'||nm==='lv_tgt')&&!(window.__lvFix&&window.__lvFix[nm]===ev[k])){var y=ev[k];window.__lvFix=window.__lvFix||{};window.__lvFix[nm]=y;fix['shapes['+i+'].x0']=0;fix['shapes['+i+'].x1']=1;fix['shapes['+i+'].y0']=y;fix['shapes['+i+'].y1']=y;"
            "send=[nm==='lv_sl'?'sl':'tgt',y];}}"
            "if(send){window.__lvDrag=Date.now();window.Plotly.relayout(gd,fix);"
            "var inp=document.querySelector('.st-key-lv_drag input');if(inp){var st=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;"
@@ -5821,6 +5845,9 @@ def cb_live_drag():
     """A stop-loss / target line was dragged on the chart: the browser wrote 'sl|price|nonce' into the hidden box."""
     ss = st.session_state
     raw = ss.get("lv_drag") or ""
+    if raw == ss.get("_lv_drag_last"):                       # the browser can commit the same text more than once
+        return
+    ss["_lv_drag_last"] = raw
     ss["lv_drag"] = ""
     try:
         what, val, _ = raw.split("|")
