@@ -5429,7 +5429,26 @@ def live_tick(L):
             Xe = Ctx(d, tf)
             kk = min(300, len(d))
             ex[key] = (nm, d.iloc[-kk:], {"EMA 9": Xe.ema(9)[-kk:], "EMA 21": Xe.ema(21)[-kk:]})
-    L["view"] = {"df": df.iloc[-k:], "ov": ov, "extras": ex}
+    vdf = df.iloc[-k:].copy()
+    try:                                                          # the feed often sends the forming candle as one flat tick: build its high / low from every price seen
+        fb = L.setdefault("_fb", {})
+        for j in range(max(len(vdf) - 6, 0), len(vdf)):
+            key_ = int(pd.Timestamp(vdf.index[j]).value)
+            o_, h_, l_, c_ = (float(vdf[c].iloc[j]) for c in ("open", "high", "low", "close"))
+            if j == len(vdf) - 1:
+                o_ = fb[key_][0] if key_ in fb else o_
+                h_, l_ = max(h_, ltp, o_), min(l_, ltp, o_)
+            if key_ in fb:
+                h_, l_ = max(h_, fb[key_][1]), min(l_, fb[key_][2])
+            fb[key_] = (o_, h_, l_)
+            vdf.iloc[j, vdf.columns.get_loc("high")] = h_
+            vdf.iloc[j, vdf.columns.get_loc("low")] = l_
+            vdf.iloc[j, vdf.columns.get_loc("open")] = o_
+        for old in sorted(fb)[:-40]:
+            fb.pop(old, None)
+    except Exception:
+        vdf = df.iloc[-k:]
+    L["view"] = {"df": vdf, "ov": ov, "extras": ex}
     if L["first"]:
         L["first"] = False
         if i >= 0:
@@ -7389,7 +7408,7 @@ def ca_bins_ui(sym, it, items, tf_):
     kind = "Difference" if (DIFF_SEP in sym and "/" not in sym) else "Ratio"
     st.markdown(f"#### 📦 {kind} bins")
     st.caption(f"The {kind.lower()} value range is split into equal, non-overlapping bins. For every bin the table shows two things for each selected ticker: "
-               f"(1) what it did on the candles where the {kind.lower()} closed inside that bin (compounded return, average candle return, share of up candles) and "
+               f"(1) what it did on the candles where the {kind.lower()} closed inside that bin (optional PAST-record columns: total return of those candles stitched together, average candle return, share of up candles - these describe history, not the future) and "
                f"(2) the **NEXT N candles** columns - after the {kind.lower()} was in that bin, how many % and how many points the ticker moved on average over the "
                f"following N candles, how often it ended higher, and the expected direction (▲ up / ▼ down). The bin it is in right now is highlighted.")
     s = slug(sym)
@@ -7422,15 +7441,18 @@ def ca_bins_ui(sym, it, items, tf_):
     tb, cur = ca_bins(ser, sym, edges, int(fw))
     show = tb.drop(columns="_cur")
     N_ = int(fw)
-    LBL = {"Cum %": "Return while in this bin (compounded %)", "Avg bar %": "Average per-candle return %", "Win %": "Candles that closed up %",
+    LBL = {"Cum %": "PAST total return of all candles inside this bin, stitched together (compounded %) - not a forecast", "Avg bar %": "Average per-candle return %", "Win %": "Candles that closed up %",
            f"Next {N_} bars %": f"NEXT {N_} candles: average move %", f"Next {N_} pts": f"NEXT {N_} candles: average move (points)",
            f"Next {N_} up": f"NEXT {N_} candles: times it ended higher %", f"Next {N_} dir": f"NEXT {N_} candles: expected direction",
            f"Next {N_} n": f"NEXT {N_} candles: cases counted"}
     inv = {v: k for k, v in LBL.items()}
-    dflt = [LBL["Cum %"], LBL[f"Next {N_} bars %"], LBL[f"Next {N_} pts"], LBL[f"Next {N_} up"], LBL[f"Next {N_} dir"]]
-    meas_l = st.multiselect("Measures", list(LBL.values()), default=dflt, key=f"ca_bins_ms2_{s}",
+    dflt = [LBL[f"Next {N_} bars %"], LBL[f"Next {N_} pts"], LBL[f"Next {N_} up"], LBL[f"Next {N_} dir"]]
+    meas_l = st.multiselect("Measures", list(LBL.values()), default=dflt, key=f"ca_bins_ms3_{s}",
                             help=f"'NEXT {N_} candles' columns answer: when the {kind.lower()} was in this bin, what did each ticker do over the following "
-                                 f"{N_} candles - on average how many % and how many points it moved, and how often it ended higher.")
+                                 f"{N_} candles - on average how many % and how many points it moved, and how often it ended higher. "
+                                 "The 'PAST total return' column is only a historical record: take every candle whose "+kind.lower()+" closed in this bin, "
+                                 "multiply their individual candle returns together and show the result. It is NOT the next-N-candles return, "
+                                 "and it is not a prediction - use the NEXT N columns for that.")
     meas = [inv[x] for x in meas_l]
     show = show.reset_index(drop=True)
     cols = [("", "Bin"), ("", "Bars"), ("", "Time %")]
@@ -7446,11 +7468,11 @@ def ca_bins_ui(sym, it, items, tf_):
     tb2.loc[cur, ("", "Bin")] = f"{tb2.loc[cur, ('', 'Bin')]}  ◀ now"
     hl = lambda r_: ["font-weight:700;background-color:rgba(255,212,0,0.20)" if r_.name == cur else "" for _ in r_]   # noqa: E731
     num_ = [c_ for c_ in cols if c_[0] and not c_[1].endswith(("direction", "counted"))]
-    fmt = {c_: "{:+,.2f}" for c_ in num_ if "move" in c_[1] or "Return while" in c_[1]}
+    fmt = {c_: "{:+,.2f}" for c_ in num_ if "move" in c_[1] or "PAST total" in c_[1]}
     fmt.update({c_: "{:,.2f}" for c_ in num_ if c_ not in fmt})
     fmt.update({c_: "{:,.4f}" for c_ in num_ if c_[1].startswith("Average per-candle")})
     fmt.update({c_: "{:,.0f}" for c_ in cols if c_[1].endswith("counted")})
-    ud_ = [c_ for c_ in cols if c_[0] and ("move" in c_[1] or "Return while" in c_[1] or c_[1].endswith("direction"))]
+    ud_ = [c_ for c_ in cols if c_[0] and ("move" in c_[1] or "PAST total" in c_[1] or c_[1].endswith("direction"))]
     colr = lambda v: ("color:#00c853;font-weight:700" if (isinstance(v, (int, float)) and v > 0) or (isinstance(v, str) and v.startswith("▲"))    # noqa: E731
                       else "color:#ff5252;font-weight:700" if (isinstance(v, (int, float)) and v < 0) or (isinstance(v, str) and v.startswith("▼")) else "")
     sty = tb2.style.apply(hl, axis=1).format(fmt, na_rep="-")
