@@ -5560,6 +5560,11 @@ def live_patch_js(L, cfg):
         if len(a_) == len(d):                                   # same rule as candle_fig: only full-length overlays are drawn
             ov_[nm_] = None if not np.isfinite(a_[-1]) else float(a_[-1])
     P["ov"] = ov_
+    nb_ = min(6, len(d))                                         # the few bars before the forming one: their final values replace what was patched while they were forming
+    P["pb"] = [[(lambda q: (q.tz_localize(None) if q.tzinfo else q).strftime("%Y-%m-%dT%H:%M:%S"))(pd.Timestamp(d.index[j])),
+                float(d["open"].iloc[j]), float(d["high"].iloc[j]), float(d["low"].iloc[j]), float(d["close"].iloc[j])] for j in range(len(d) - nb_, len(d) - 1)]
+    P["pov"] = {nm_: [(float(x_) if np.isfinite(x_) else None) for x_ in np.asarray(arr_, float)[len(d) - nb_:len(d) - 1]]
+                for nm_, arr_ in (v.get("ov") or {}).items() if len(np.asarray(arr_, float)) == len(d)}
     js = ("(function(){var P=" + json.dumps(P) + ";var U=" + json.dumps(PLOTLY_JS_URL) + ";"
           "function norm(x){return String(x instanceof Date?x.toISOString():x).replace(' ','T').slice(0,19);}"
           "function apply(Pl,gd){var tr=gd.data&&gd.data[0];if(!tr||tr.type!=='candlestick'||!tr.x||!tr.x.length)return;"
@@ -5569,6 +5574,12 @@ def live_patch_js(L, cfg):
           "return Array.from(new T(u.buffer));}return a;}"
           "['open','high','low','close'].forEach(function(k){tr[k]=dec(tr[k]);});"
           "var ovt=[];gd.data.forEach(function(t,j){if(j > 0&&t.type!=='candlestick'&&t.mode==='lines'&&P.ov&&P.ov[t.name]!==undefined&&t.x&&t.x.length===tr.x.length){t.y=dec(t.y);ovt.push(t);}});"
+          "(P.pb||[]).forEach(function(b,bi){var ix=-1;for(var q=tr.x.length-1;q >= Math.max(0,tr.x.length-14);q--){if(norm(tr.x[q])===b[0]){ix=q;break;}}"
+          "if(ix < 0){if(b[0] > norm(tr.x[tr.x.length-1])){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(b[0]);tr.open.push(b[1]);tr.high.push(b[2]);tr.low.push(b[3]);tr.close.push(b[4]);"
+          "ovt.forEach(function(t){t.x=Array.prototype.slice.call(t.x);t.y=Array.prototype.slice.call(t.y);t.x.push(b[0]);var z=P.pov[t.name];t.y.push(z?z[bi]:null);});}return;}"
+          "tr.open[ix]=b[1];tr.high[ix]=b[2];tr.low[ix]=b[3];tr.close[ix]=b[4];"
+          "ovt.forEach(function(t){var z=P.pov[t.name];if(z&&z[bi]!=null)t.y[ix]=z[bi];});});"
+          "n=tr.x.length-1;lt=norm(tr.x[n]);"
           "var rel={};"
           "if(P.t > lt){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(P.t);tr.open.push(P.o);tr.high.push(P.h);tr.low.push(P.l);tr.close.push(P.c);"
           "ovt.forEach(function(t){t.x=Array.prototype.slice.call(t.x);t.y=Array.prototype.slice.call(t.y);t.x.push(P.t);t.y.push(P.ov[t.name]);});"
