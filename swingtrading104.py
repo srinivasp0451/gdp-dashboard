@@ -5586,6 +5586,8 @@ def live_patch_js(L, cfg):
           "if(hi2 > yr[1]||lo2 < yr[0])rel['yaxis.range']=[Math.min(yr[0],lo2-pd),Math.max(yr[1],hi2+pd)];}"
           "var sh=gd.layout.shapes||[],an=gd.layout.annotations||[],lab={lv_entry:'Entry',lv_sl:'SL',lv_tgt:'Target',lv_ltp:'LTP'};"
           "var val={lv_entry:P.entry,lv_sl:P.sl,lv_tgt:P.tgt,lv_ltp:P.ltp};"
+          "var pnd=window.__lvPend||{};[['sl','lv_sl'],['tgt','lv_tgt']].forEach(function(z){var q=pnd[z[0]];if(!q)return;"
+          "if(Date.now()-q.t > 8000||(P[z[0]]!=null&&Math.abs(P[z[0]]-q.y) < 0.01)){delete pnd[z[0]];return;}val[z[1]]=q.y;});"
           "sh.forEach(function(s,i){if(s&&s.name&&val[s.name]!=null){rel['shapes['+i+'].y0']=val[s.name];rel['shapes['+i+'].y1']=val[s.name];"
           "}});"
           "an.forEach(function(a,j){if(!a||!a.text)return;var k=null;for(var nm in lab){if(a.text===lab[nm]||a.text.indexOf(lab[nm]+' ')===0)k=nm;}"
@@ -5665,9 +5667,12 @@ def live_patch_js(L, cfg):
            "if((nm==='lv_sl'||nm==='lv_tgt')&&!(window.__lvFix&&window.__lvFix[nm]===ev[k])){var y=ev[k];window.__lvFix=window.__lvFix||{};window.__lvFix[nm]=y;fix['shapes['+i+'].x0']=0;fix['shapes['+i+'].x1']=1;fix['shapes['+i+'].y0']=y;fix['shapes['+i+'].y1']=y;"
            "send=[nm==='lv_sl'?'sl':'tgt',y];}}"
            "if(send){window.__lvDrag=Date.now();window.Plotly.relayout(gd,fix);"
+           "window.__lvPend=window.__lvPend||{};window.__lvPend[send[0]]={y:Number(send[1]),t:Date.now()};"
            "var inp=document.querySelector('.st-key-lv_drag input');if(inp){var st=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;"
+           "try{inp.focus({preventScroll:true});}catch(e){}"
            "st.call(inp,send[0]+'|'+Number(send[1]).toFixed(4)+'|'+Date.now());inp.dispatchEvent(new Event('input',{bubbles:true}));"
-           "inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));inp.blur();}}});}"
+           "['keydown','keypress','keyup'].forEach(function(t){inp.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));});"
+           "inp.blur();}}});}"
            "var n=0;var iv=setInterval(function(){n++;bind();if(n > 30)clearInterval(iv);},300);"
            "})();")
     if re.search(r"<[/\w!]", js):                       # the HTML sanitiser drops scripts containing '<x' (mXSS guard)
