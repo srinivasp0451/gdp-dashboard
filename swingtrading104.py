@@ -3859,6 +3859,17 @@ def render_sidebar():
                         "included); with Dhan orders + an options segment live trading sends real CE/PE orders and uses the real option LTP. "
                         "SL / target / trailing / activation / scaling below apply to each leg in **premium points / ₹**; the straddle's P&L is the sum "
                         "of both legs. Both legs are squared off at expiry.")
+                Ps_ = P[STRADDLE]
+                Ps_["pnl_on"] = w_chk("Exit the straddle / strangle on combined PnL limits", "sb_st_pnl_on", False)
+                Ps_.update(loss_on=True, loss_amt=1000.0, prof_on=True, prof_amt=2000.0)
+                if Ps_["pnl_on"]:
+                    q1, q2 = st.columns(2)
+                    Ps_["loss_on"] = w_chk("Exit when combined PnL is at or below the loss (₹)", "sb_st_loss_on", True, box=q1)
+                    Ps_["loss_amt"] = w_num("Loss limit ₹", "sb_st_loss_amt", 1000.0, box=q1, min_value=0.0, step=100.0, format="%.2f")
+                    Ps_["prof_on"] = w_chk("Exit when combined PnL is at or above the profit (₹)", "sb_st_prof_on", True, box=q2)
+                    Ps_["prof_amt"] = w_num("Profit target ₹", "sb_st_prof_amt", 2000.0, box=q2, min_value=0.0, step=100.0, format="%.2f")
+                    st.caption("Combined PnL = both legs added together (gross, before charges), including any leg that already exited in this cycle. "
+                               "Checked on every live tick; when hit, all open legs are squared off.")
         elif strategy == "Hybrid":
             st.session_state.setdefault("sb_hy_sel", ["EMA/SMA Crossover", "RSI 60/40"])
             st.session_state["sb_hy_sel"] = [x for x in st.session_state["sb_hy_sel"] if x in STRATS]
@@ -5151,6 +5162,38 @@ def cb_start(cfg):
                   "(then the real option LTP is used).")
 
 
+def st_cycle_total(L):
+    """Combined gross PnL of the current straddle / strangle cycle: legs already closed + open legs at their last premium."""
+    cy = L.setdefault("cyc", {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []})
+    tot = cy["closed"]
+    for sl_ in ("pos", "pos2"):
+        p = L.get(sl_)
+        if p and p.get("leg"):
+            tot += pos_pnl(p, float(p.get("px", L["ltp"])))[0]
+    cy["hi"], cy["lo"] = max(cy["hi"], tot), min(cy["lo"], tot)
+    return tot
+
+
+def st_cycle_check(L, cfg):
+    """Track the highest / lowest combined PnL and apply the optional combined profit / loss exit."""
+    if not live_positions(L):
+        return
+    tot = st_cycle_total(L)
+    P = cfg["sp"][STRADDLE]
+    if not P.get("pnl_on"):
+        return
+    why = None
+    if P.get("loss_on", True) and tot <= -abs(float(P.get("loss_amt", 1000.0))):
+        why = f"Straddle PnL loss limit (-{abs(float(P.get('loss_amt', 1000.0))):,.0f})"
+    elif P.get("prof_on", True) and tot >= float(P.get("prof_amt", 2000.0)):
+        why = f"Straddle PnL profit target (+{float(P.get('prof_amt', 2000.0)):,.0f})"
+    if why:
+        for sl_ in ("pos", "pos2"):
+            p = L.get(sl_)
+            if p:
+                close_position(L, float(p.get("px", L["ltp"])), why, sl_)
+
+
 def close_position(L, price, reason, slot="pos"):
     cfg, p = L["cfg"], L.get(slot)
     if not p or cfg is None:
@@ -5168,8 +5211,22 @@ def close_position(L, price, reason, slot="pos"):
     if p.get("leg"):
         rec["Recommendation"] = f"BUY {p['leg']}"
         rec["Strike"] = (L.get("st") or {}).get("K", {}).get(p["leg"])
+        _g0 = pos_pnl(p, price)[0]
+        rec["Highest PnL"] = round(max(p.get("pk", _g0), _g0), 2)
+        rec["Lowest PnL"] = round(min(p.get("tr", _g0), _g0), 2)
+        cy = L.setdefault("cyc", {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []})
+        cy["closed"] += float(rec["PnL"])
+        _keep = L[slot]
+        L[slot] = None
+        st_cycle_total(L)
+        L[slot] = _keep
+        cy["recs"].append(rec)
+        for r_ in cy["recs"]:
+            r_["Combined Highest PnL"], r_["Combined Lowest PnL"] = round(cy["hi"], 2), round(cy["lo"], 2)
     L["trades"].append(rec)
     L[slot] = None
+    if p.get("leg") and not live_positions(L):
+        L["cyc"] = {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []}
     if not live_positions(L) and cfg["sp"].get(cfg["strategy"], {}).get("repeat"):
         L["fired"] = False
     logmsg(L, f"EXIT {rec['Recommendation']} @ {rec['Exit Price']} ({reason}) pts={rec['Points']} net={rec['Net PnL']}")
@@ -5469,6 +5526,9 @@ def live_tick(L):
                 close_position(L, px, "Expiry square-off", slot)
                 continue
             Xl = st_leg_ctx(X, cfg, pos["leg"], s_["K"][pos["leg"]], s_["exp"], s_["iv"])
+        if pos.get("leg"):
+            _g = pos_pnl(pos, px)[0]
+            pos["pk"], pos["tr"] = max(pos.get("pk", _g), _g), min(pos.get("tr", _g), _g)
         don, dmin, dmax = dur_cfg(cfg)
         el = mkt_seconds(pos["t_entry"], now_, cfg["sym"]) if don else 0.0
         hold = don and el < dmin                              # inside the minimum holding time: no exit yet
@@ -5499,6 +5559,10 @@ def live_tick(L):
             why = None if hold else signal_exit(pos, Xl, i, cfg, sig)
             if why:
                 close_position(L, px, why, slot)
+    if not L["running"]:
+        return
+    if cfg["strategy"] == STRADDLE:
+        st_cycle_check(L, cfg)
     if not L["running"]:
         return
     if cfg["strategy"] == STRADDLE:                          # BUY CE + BUY PE (both long premium) opened together, immediately
@@ -6139,6 +6203,9 @@ def live_panel():
         if S_:
             st.markdown(f"**Expiry: {S_['exp'].strftime('%a %d %b %Y')}** (15:30 IST) · IV {S_['iv'] * 100:.1f}% · price source: {S_['src']}"
                         + (f"  \n⚠ {S_['msg']}" if S_.get("msg") else ""))
+        cy_ = L.get("cyc")
+        if cy_ and poss:
+            st.markdown(f"**This cycle - combined PnL:** now {st_cycle_total(L):+,.2f} · highest {cy_['hi']:+,.2f} · lowest {cy_['lo']:+,.2f} (₹, before charges)")
         ldf = pd.DataFrame(legs)
         st.dataframe(style_pnl(ldf, ["PnL", "Points", "Return %"]), hide_index=True, **STRETCH)
         downloads(ldf, "live_open_legs", "lv_legs")
@@ -6256,9 +6323,10 @@ def history_panel():
     show_metrics({k: m[k] for k in ["Total trades", "Winning trades", "Losing trades", "Accuracy %", "Points won",
                                     "Points lost", "Net points", "PnL before charges", "Total charges", "PnL after charges"]})
     cols = ["Entry Time (IST)", "Exit Time (IST)", "Ticker", "Timeframe", "Strategy", "Leg", "Recommendation", "Entry Price",
-            "Exit Price", "Highest Price", "Lowest Price", "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL",
-            "Duration", "Exit Reason"]
-    st.dataframe(style_pnl(tr[[c for c in cols if c in tr.columns]].iloc[::-1], ["Points", "Return %", "Net Return %", "PnL", "Net PnL"]), hide_index=True, **STRETCH)
+            "Exit Price", "Highest Price", "Lowest Price", "Highest PnL", "Lowest PnL", "Combined Highest PnL", "Combined Lowest PnL",
+            "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL", "Duration", "Exit Reason"]
+    st.dataframe(style_pnl(tr[[c for c in cols if c in tr.columns]].iloc[::-1], ["Points", "Return %", "Net Return %", "PnL", "Net PnL", "Highest PnL", "Lowest PnL",
+                                                                                   "Combined Highest PnL", "Combined Lowest PnL"]), hide_index=True, **STRETCH)
     downloads(tr, "live_trades", "hist")
     returns_section(tr, "hist", "📈 Returns (live trades)")
 
