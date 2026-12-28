@@ -3497,6 +3497,20 @@ def w_chk(label, key, default=False, box=st):
     return box.checkbox(label, key=key)
 
 
+def cb_run_flag(key, val):
+    st.session_state[key] = val
+
+
+def run_toggle(label, key, box=st):
+    """Explicit Start / Stop buttons for an auto-refresh loop (state lives in session_state[key])."""
+    ss = st.session_state
+    ss.setdefault(key, False)
+    box.button(f"▶ Start {label}", key=key + "_go", on_click=cb_run_flag, args=(key, True), disabled=bool(ss[key]), type="primary")
+    box.button(f"⏹ Stop {label}", key=key + "_stop", on_click=cb_run_flag, args=(key, False), disabled=not ss[key])
+    box.caption("🟢 running" if ss[key] else "⏹ stopped")
+    return bool(ss[key])
+
+
 def w_txt(label, key, default="", box=st, **kw):
     st.session_state.setdefault(key, default)
     return box.text_input(label, key=key, **kw)
@@ -6313,6 +6327,43 @@ def tab_live(cfg):
 # ----------------------------------------------------------------------------
 # Trade history (live trades only)
 # ----------------------------------------------------------------------------
+def hist_hilo_plot(tr):
+    """Per trade: the best open profit and worst open loss reached while the trade was live, against what it finally made."""
+    d = tr.copy()
+    qty = d["Qty"].to_numpy(float) if "Qty" in d else np.ones(len(d))
+    hi = d["Highest PnL"] if "Highest PnL" in d else pd.Series(np.nan, index=d.index)
+    lo = d["Lowest PnL"] if "Lowest PnL" in d else pd.Series(np.nan, index=d.index)
+    if "Max Profit (pts)" in d:
+        hi = hi.fillna(pd.Series(d["Max Profit (pts)"].to_numpy(float) * qty, index=d.index))
+    if "Max Loss (pts)" in d:
+        lo = lo.fillna(pd.Series(-d["Max Loss (pts)"].to_numpy(float) * qty, index=d.index))
+    d["_hi"], d["_lo"], d["_fin"] = hi.astype(float), lo.astype(float), d["PnL"].astype(float)
+    d["_lab"] = [f"{str(a)[5:16]} {l_}".strip() for a, l_ in zip(d["Entry Time (IST)"], d["Leg"] if "Leg" in d else [""] * len(d))]
+    basis = "Each trade (leg)"
+    if "Combined Highest PnL" in d and d["Combined Highest PnL"].notna().any():
+        basis = st.radio("Straddle / strangle view", ["Each trade (leg)", "Whole straddle (CE + PE combined)"], horizontal=True, key="hist_hl_basis")
+    if basis.startswith("Whole"):
+        g = d[d["Combined Highest PnL"].notna()].groupby("Entry Time (IST)", sort=False)
+        d = pd.DataFrame({"_hi": g["Combined Highest PnL"].first(), "_lo": g["Combined Lowest PnL"].first(), "_fin": g["PnL"].sum()}).reset_index()
+        d["_lab"] = d["Entry Time (IST)"].astype(str).str[5:16] + " straddle"
+    d = d.reset_index(drop=True)
+    fg = go.Figure()
+    fg.add_trace(go.Bar(x=d.index + 1, y=d["_hi"], name="Highest profit reached", marker_color="#26a69a", customdata=d["_lab"], hovertemplate="%{customdata}<br>Highest: ₹%{y:,.2f}<extra></extra>"))
+    fg.add_trace(go.Bar(x=d.index + 1, y=d["_lo"], name="Lowest loss reached", marker_color="#ef5350", customdata=d["_lab"], hovertemplate="%{customdata}<br>Lowest: ₹%{y:,.2f}<extra></extra>"))
+    fg.add_trace(go.Scatter(x=d.index + 1, y=d["_fin"], mode="markers+lines", name="Final PnL (booked)", line=dict(color="#ffd400", width=1, dash="dot"),
+                            marker=dict(symbol="diamond", size=10, color="#ffd400", line=dict(color="#000", width=1)), customdata=d["_lab"],
+                            hovertemplate="%{customdata}<br>Final: ₹%{y:,.2f}<extra></extra>"))
+    fg.update_layout(template="plotly_dark", height=420, barmode="relative", title="Highest profit and lowest loss reached inside each trade vs the final PnL (₹, before charges)",
+                     xaxis_title="Trade # (oldest first)", yaxis_title="₹", legend=dict(orientation="h", y=1.1), margin=dict(t=70))
+    st.plotly_chart(fg, key="hist_hl_fig", **STRETCH)
+    ok = d.dropna(subset=["_hi", "_lo"])
+    if len(ok):
+        gave = (ok["_hi"] - ok["_fin"]).clip(lower=0)
+        st.caption(f"Average best open profit **₹{ok['_hi'].mean():,.2f}** · average worst open loss **₹{ok['_lo'].mean():,.2f}** · average final **₹{ok['_fin'].mean():,.2f}** · "
+                   f"average profit given back before exit **₹{gave.mean():,.2f}**. Bars up = the most the trade was ever in profit; bars down = the deepest it ever went into loss; "
+                   "the diamond = what it finally booked. Values come from prices seen while the trade was live.")
+
+
 def history_panel():
     L = live_state()
     tr = pd.DataFrame(L["trades"])
@@ -6328,6 +6379,8 @@ def history_panel():
     st.dataframe(style_pnl(tr[[c for c in cols if c in tr.columns]].iloc[::-1], ["Points", "Return %", "Net Return %", "PnL", "Net PnL", "Highest PnL", "Lowest PnL",
                                                                                    "Combined Highest PnL", "Combined Lowest PnL"]), hide_index=True, **STRETCH)
     downloads(tr, "live_trades", "hist")
+    if st.checkbox("📊 Plot highest profit / lowest loss of each trade", value=False, key="hist_hl"):
+        hist_hilo_plot(tr)
     returns_section(tr, "hist", "📈 Returns (live trades)")
 
 
@@ -10129,7 +10182,7 @@ def tab_scv(cfg):
     strict = w_chk("Strict 'just started' logic", "scv_strict", True, box=b[0])
     show_all = w_chk("Plot all tickers (not only matches)", "scv_all", False, box=b[1])
     bars = w_num("Candles to plot", "scv_bars", 150, box=b[2], min_value=30, step=10)
-    auto = w_chk("Auto-refresh (live)", "scv_auto", False, box=b[3])
+    auto = run_toggle("auto-refresh", "scv_auto", box=b[3])
     every = w_num("Refresh every (s)", "scv_every", 60, box=b[4], min_value=10)
     show_rows = st.checkbox("Show all scanned tickers in the table (incl. non-matches and other phases)", value=False, key="scv_rows")
     st.caption("Strict: the move has just turned - e.g. price rises after the previous n bars were flat/down, OI falls after rising/flat, ΔOI turns lower and negative, "
@@ -11943,8 +11996,9 @@ def _tab_similar_body(cfg):
     if len(idxs) > 25:
         st.warning(f"{len(idxs)} charts requested - drawing the first 25 on screen only (the Word export button below still includes all of them).")
     idxs = idxs[:25]
-    watch = st.checkbox("🔔 Watch live prices for the plotted set-ups - alert when entry / SL / target is reached (needs Sound alerts ticked in the sidebar for the beep)",
-                        value=False, key="ss_watch")
+    st.markdown("🔔 **Watch live prices for the plotted set-ups** - alert when entry / SL / target is reached (needs Sound alerts ticked in the sidebar for the beep)")
+    _wc = st.columns(3)
+    watch = run_toggle("level watch", "ss_watch", box=_wc[0])
     wev = int(st.number_input("Watch every (s)", min_value=10, value=30, step=5, key="ss_watch_s")) if watch else 0
     for i_ in idxs:
         x = rows[i_]
@@ -13268,7 +13322,7 @@ def tab_poi(cfg):
     o["show_doi"] = c[1].checkbox("Show change in OI", value=True, key="poi_showdoi")
     o["strip"] = c[2].checkbox("Status strip on charts", value=True, key="poi_strip")
     o["marks"] = c[3].checkbox("Mark unusual candles", value=True, key="poi_marks")
-    auto = c[4].checkbox("Auto-refresh every 60 s", value=False, key="poi_auto")
+    auto = run_toggle("auto-refresh (60 s)", "poi_auto", box=c[4])
     u = st.columns(5)
     umode = u[0].selectbox("Unusual activity measured as", ["σ (z-score vs last 50 candles)", "Percent", "Absolute number"], key="poi_um")
     mk = {"σ (": "z", "Per": "pct", "Abs": "abs"}[umode[:3]]
