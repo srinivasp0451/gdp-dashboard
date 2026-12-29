@@ -2087,6 +2087,8 @@ STRATS[FP_NAME] = (st_footprint, FP_SCHEMA)
 
 ACT = ["Buy", "Sell", "None"]
 STRADDLE = "Straddle / Strangle (CE + PE)"
+AVG_SL_MODES = ["Fixed points", "Fixed percentage", "Trailing SL (points behind the peak)", "Trailing SL stepwise (jumps)", "Trailing SL smooth after activation"]
+AVG_TG_MODES = ["Fixed points", "Fixed percentage", "Trailing target (display only)"]
 IMMEDIATE = {
     "Simple Buy": [("repeat", "Re-enter after exit (live)", False)],
     "Simple Sell": [("repeat", "Re-enter after exit (live)", False)],
@@ -3884,6 +3886,36 @@ def render_sidebar():
                     Ps_["prof_amt"] = w_num("Profit target ₹", "sb_st_prof_amt", 2000.0, box=q2, min_value=0.0, step=100.0, format="%.2f")
                     st.caption("Combined PnL = both legs added together (gross, before charges), including any leg that already exited in this cycle. "
                                "Checked on every live tick; when hit, all open legs are squared off.")
+                Ps_.update(avg_on=False, avg_sl_mode=AVG_SL_MODES[0], avg_sl_pts=10.0, avg_sl_pct=20.0, avg_step_l=10.0, avg_step_k=5.0,
+                           avg_tg_mode=AVG_TG_MODES[0], avg_tg_pts=20.0, avg_tg_pct=40.0, avg_tg_trail=10.0)
+                Ps_["avg_on"] = w_chk("Manage SL / target on the AVERAGE straddle price (ignores the normal SL / target settings)", "sb_st_avg_on", False)
+                if Ps_["avg_on"]:
+                    st.caption("Average price = quantity-weighted average of the CE and PE premiums. Its entry value is fixed when both legs are bought. "
+                               "The usual per-leg SL / target / trailing / scaling settings are NOT applied; both legs exit together when the average price hits the SL or target below.")
+                    Ps_["avg_sl_mode"] = w_sel("Stop-loss on average price", "sb_st_avg_slm", AVG_SL_MODES, AVG_SL_MODES[0])
+                    sc_ = st.columns(3)
+                    if Ps_["avg_sl_mode"] == "Fixed percentage":
+                        Ps_["avg_sl_pct"] = w_num("SL % below entry average", "sb_st_avg_slp", 20.0, box=sc_[0], min_value=0.1, step=1.0, format="%.2f")
+                    else:
+                        Ps_["avg_sl_pts"] = w_num("SL points" + (" (initial)" if ("stepwise" in Ps_["avg_sl_mode"] or "smooth" in Ps_["avg_sl_mode"]) else ""), "sb_st_avg_sln", 10.0, box=sc_[0], min_value=0.05, step=1.0, format="%.2f")
+                    if "smooth" in Ps_["avg_sl_mode"]:
+                        Ps_["avg_step_l"] = w_num("Start trailing after L points of gain", "sb_st_avg_stl", 10.0, box=sc_[1], min_value=0.05, step=1.0, format="%.2f")
+                        Ps_["avg_step_k"] = w_num("SL sits K points below the peak", "sb_st_avg_stk", 5.0, box=sc_[2], min_value=0.0, step=1.0, format="%.2f")
+                        st.caption("Example: entry average 50, SL 10 -> 40. When the average reaches 60 (50 + L) the SL becomes 55 (60 - K); at 61 it is 56, at 62 it is 57 ... "
+                                   "it follows the peak smoothly, point for point, and never moves down.")
+                    elif "stepwise" in Ps_["avg_sl_mode"]:
+                        Ps_["avg_step_l"] = w_num("Every L points of gain", "sb_st_avg_stl", 10.0, box=sc_[1], min_value=0.05, step=1.0, format="%.2f")
+                        Ps_["avg_step_k"] = w_num("SL sits K points below that level", "sb_st_avg_stk", 5.0, box=sc_[2], min_value=0.0, step=1.0, format="%.2f")
+                        st.caption("Example: entry average 50, SL 10 -> 40. When the average reaches 60 (50 + L) the SL jumps to 60 - K = 55; at 70 it jumps to 65, and so on. The SL never moves down.")
+                    Ps_["avg_tg_mode"] = w_sel("Target on average price", "sb_st_avg_tgm", AVG_TG_MODES, AVG_TG_MODES[0])
+                    tc_ = st.columns(2)
+                    if Ps_["avg_tg_mode"] == "Fixed percentage":
+                        Ps_["avg_tg_pct"] = w_num("Target % above entry average", "sb_st_avg_tgp", 40.0, box=tc_[0], min_value=0.1, step=1.0, format="%.2f")
+                    elif Ps_["avg_tg_mode"] == "Fixed points":
+                        Ps_["avg_tg_pts"] = w_num("Target points above entry average", "sb_st_avg_tgn", 20.0, box=tc_[0], min_value=0.05, step=1.0, format="%.2f")
+                    else:
+                        Ps_["avg_tg_trail"] = w_num("Target kept this many points above the peak average", "sb_st_avg_tgt", 10.0, box=tc_[0], min_value=0.05, step=1.0, format="%.2f")
+                        st.caption("Trailing target is display only - it is shown on the live panel but never exits the trade.")
         elif strategy == "Hybrid":
             st.session_state.setdefault("sb_hy_sel", ["EMA/SMA Crossover", "RSI 60/40"])
             st.session_state["sb_hy_sel"] = [x for x in st.session_state["sb_hy_sel"] if x in STRATS]
@@ -5188,19 +5220,78 @@ def st_cycle_total(L):
     return tot
 
 
+def st_avg_now(L):
+    ps = [L[x] for x in ("pos", "pos2") if L.get(x) and L[x].get("leg")]
+    q = sum(p["qty"] for p in ps)
+    return (sum(float(p.get("px", p["entry"])) * p["qty"] for p in ps) / q) if q else None
+
+
+def st_avg_init(L, cfg):
+    """Fix the entry average of the straddle / strangle and, in average mode, take the per-leg SL / target away from the legs."""
+    ps = [L[x] for x in ("pos", "pos2") if L.get(x) and L[x].get("leg")]
+    L["cyc"] = {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []}
+    L["avg"] = None
+    if not ps:
+        return
+    q = sum(p["qty"] for p in ps)
+    cost = sum(p["entry"] * p["qty"] for p in ps)
+    L["cyc"]["cost"] = cost
+    P = cfg["sp"][STRADDLE]
+    L["avg"] = {"entry": cost / q, "peak": cost / q, "sl": None, "tgt": None, "tgt_disp": False, "on": bool(P.get("avg_on"))}
+    if P.get("avg_on"):
+        for p in ps:
+            p.update(sl=None, tgt=None, init_sl=None, init_tgt=None, tgt_disp=False, avgmode=True)
+        st_avg_levels(L, cfg, cost / q)
+
+
+def st_avg_levels(L, cfg, a):
+    """Recompute the average-price SL / target for the current average premium a."""
+    A, P = L["avg"], cfg["sp"][STRADDLE]
+    e = A["entry"]
+    A["peak"] = max(A["peak"], a)
+    m = P["avg_sl_mode"]
+    if m == "Fixed points":
+        sl = e - P["avg_sl_pts"]
+    elif m == "Fixed percentage":
+        sl = e * (1 - P["avg_sl_pct"] / 100.0)
+    elif m.startswith("Trailing SL (points"):
+        sl = A["peak"] - P["avg_sl_pts"]
+    elif "smooth" in m:
+        sl = e - P["avg_sl_pts"]
+        if A["peak"] >= e + P["avg_step_l"] - 1e-9:                # activated once the average gains L points; then SL = peak - K, point for point
+            sl = max(sl, A["peak"] - P["avg_step_k"])
+    else:
+        sl = e - P["avg_sl_pts"]
+        n_ = math.floor((A["peak"] - e) / P["avg_step_l"] + 1e-9) if A["peak"] > e else 0
+        if n_ >= 1:
+            sl = max(sl, e + n_ * P["avg_step_l"] - P["avg_step_k"])
+    A["sl"] = sl if A["sl"] is None else max(A["sl"], sl)          # an SL never loosens
+    t = P["avg_tg_mode"]
+    A["tgt_disp"] = t.startswith("Trailing")
+    A["tgt"] = (e + P["avg_tg_pts"]) if t == "Fixed points" else e * (1 + P["avg_tg_pct"] / 100.0) if t == "Fixed percentage" else A["peak"] + P["avg_tg_trail"]
+
+
 def st_cycle_check(L, cfg):
     """Track the highest / lowest combined PnL and apply the optional combined profit / loss exit."""
     if not live_positions(L):
         return
     tot = st_cycle_total(L)
     P = cfg["sp"][STRADDLE]
-    if not P.get("pnl_on"):
-        return
-    why = None
-    if P.get("loss_on", True) and tot <= -abs(float(P.get("loss_amt", 1000.0))):
-        why = f"Straddle PnL loss limit (-{abs(float(P.get('loss_amt', 1000.0))):,.0f})"
-    elif P.get("prof_on", True) and tot >= float(P.get("prof_amt", 2000.0)):
-        why = f"Straddle PnL profit target (+{float(P.get('prof_amt', 2000.0)):,.0f})"
+    A, why = L.get("avg"), None
+    if A and A.get("on") and P.get("avg_on"):
+        ps_ = [L[x] for x in ("pos", "pos2") if L.get(x) and L[x].get("leg")]
+        a = st_avg_now(L)
+        if len(ps_) == 2 and a is not None:
+            st_avg_levels(L, cfg, a)
+            if a <= A["sl"]:
+                why = f"Straddle average SL hit (avg {a:,.2f} <= {A['sl']:,.2f})"
+            elif A["tgt"] is not None and not A["tgt_disp"] and a >= A["tgt"]:
+                why = f"Straddle average target hit (avg {a:,.2f} >= {A['tgt']:,.2f})"
+    if why is None and P.get("pnl_on"):
+        if P.get("loss_on", True) and tot <= -abs(float(P.get("loss_amt", 1000.0))):
+            why = f"Straddle PnL loss limit (-{abs(float(P.get('loss_amt', 1000.0))):,.0f})"
+        elif P.get("prof_on", True) and tot >= float(P.get("prof_amt", 2000.0)):
+            why = f"Straddle PnL profit target (+{float(P.get('prof_amt', 2000.0)):,.0f})"
     if why:
         for sl_ in ("pos", "pos2"):
             p = L.get(sl_)
@@ -5241,6 +5332,7 @@ def close_position(L, price, reason, slot="pos"):
     L[slot] = None
     if p.get("leg") and not live_positions(L):
         L["cyc"] = {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []}
+        L["avg"] = None
     if not live_positions(L) and cfg["sp"].get(cfg["strategy"], {}).get("repeat"):
         L["fired"] = False
     logmsg(L, f"EXIT {rec['Recommendation']} @ {rec['Exit Price']} ({reason}) pts={rec['Points']} net={rec['Net PnL']}")
@@ -5556,6 +5648,8 @@ def live_tick(L):
         if (not pos.get("leg")) and session_rule(cfg, tf) and now_.weekday() < 5 and now_.strftime("%H:%M") >= "15:29":
             close_position(L, px, "Session close square-off", slot)
             continue
+        if pos.get("avgmode"):                                # average-price mode: no per-leg SL / target / trailing / scaling
+            continue
         live_tps(L, cfg, slot, pos, px)                       # partial targets (T1, T2 ...)
         if L[slot] is None:
             continue
@@ -5585,6 +5679,7 @@ def live_tick(L):
             st_open(L, cfg, X, ltp, pd.Timestamp.now(tz=IST))
             live_enter(L, cfg, X, 1, ltp, i, "pos", leg="CE")
             live_enter(L, cfg, X, 1, ltp, i, "pos2", leg="PE")
+            st_avg_init(L, cfg)
     elif L["pos"] is None and not st.session_state.get("lv_manual_only"):
         if cfg["strategy"] in IMMEDIATE:
             side = immediate_live(L, cfg, X, ltp)
@@ -6217,7 +6312,18 @@ def live_panel():
         if S_:
             st.markdown(f"**Expiry: {S_['exp'].strftime('%a %d %b %Y')}** (15:30 IST) · IV {S_['iv'] * 100:.1f}% · price source: {S_['src']}"
                         + (f"  \n⚠ {S_['msg']}" if S_.get("msg") else ""))
-        cy_ = L.get("cyc")
+        cy_, A_ = L.get("cyc"), L.get("avg")
+        if A_ and poss:
+            a_now = st_avg_now(L)
+            tot_ = st_cycle_total(L)
+            pct_ = tot_ / cy_["cost"] * 100 if cy_ and cy_.get("cost") else 0.0
+            col_ = "green" if tot_ > 0 else "red" if tot_ < 0 else "gray"
+            m_ = st.columns(5)
+            m_[0].metric("Average entry price", f"{A_['entry']:,.2f}")
+            m_[1].metric("Average price now", f"{a_now:,.2f}" if a_now is not None else "-", None if a_now is None else f"{a_now - A_['entry']:+,.2f}")
+            m_[2].metric("Average SL", "-" if A_["sl"] is None else f"{A_['sl']:,.2f}")
+            m_[3].metric("Average target" + (" (display)" if A_["tgt_disp"] else ""), "-" if A_["tgt"] is None else f"{A_['tgt']:,.2f}")
+            m_[4].markdown(f"Combined PnL %  \n### :{col_}[{pct_:+.2f}%]  \n:{col_}[₹{tot_:+,.2f}]")
         if cy_ and poss:
             st.markdown(f"**This cycle - combined PnL:** now {st_cycle_total(L):+,.2f} · highest {cy_['hi']:+,.2f} · lowest {cy_['lo']:+,.2f} (₹, before charges)")
         ldf = pd.DataFrame(legs)
@@ -7420,6 +7526,17 @@ def doc_all_btn(group):
     st.download_button(f"📚 Export all {len(items)} candlestick chart(s) of this tab to one Word file", data=lambda: figs_docx(items, group),
                        file_name=f"{nm}_charts.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                        key=f"docall_{nm}", help="Builds the picture of every chart in this tab, including ones not drawn on screen (≈0.5 s each, so a long list takes a while).")
+
+
+def lazy_tab(group, tab, fn, *a):
+    """Tabs that download data as soon as they are drawn (Rule of 16, Option probability, Footprint) are built only once they are first opened -
+    this keeps the app's start-up fast. After the first visit they behave exactly as before (always drawn, so their inputs are kept)."""
+    flag = f"_lazy_{slug(group)}"
+    if getattr(tab, "open", True) or st.session_state.get(flag):
+        st.session_state[flag] = True
+        tabrun(group, fn, *a)
+    else:
+        st.info(f"**{group}** loads when you open this tab (so the app starts faster).")
 
 
 def tabrun(group, fn, *a):
@@ -12310,6 +12427,12 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
     idx = np.arange(i0, n1)
     lab = [fmt_ts(t_)[5:16] for t_ in X.t[i0:n1]]
     pos = {int(i): j for j, i in enumerate(idx)}
+    _shp = []
+
+    def _ashape(**kw):                                       # collected and added in one go (add_shape per rectangle is very slow)
+        kw.pop("row", None), kw.pop("col", None)
+        _shp.append(dict(kw, xref="x", yref="y"))
+
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.025, row_heights=[0.62, 0.2, 0.18],
                         subplot_titles=("Price · volume profile (previous day 09:15 → today 09:15) · stacked imbalances", "Buyers vs sellers & delta (◆ = delta flip)", "Cumulative delta"))
     op = 0.55 if cells_n else 1.0
@@ -12333,7 +12456,7 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
             col = "rgba(255,215,0,0.55)" if abs(mid - pr["poc"]) < 1e-9 else \
                   "rgba(255,152,0,0.55)" if len(lv) and np.min(np.abs(lv - mid)) <= (hi_ - lo_) / 1.5 else \
                   "rgba(66,165,245,0.45)" if len(hv) and np.min(np.abs(hv - mid)) <= (hi_ - lo_) / 1.5 else "rgba(150,160,180,0.22)"
-            fig.add_shape(type="rect", x0=s_ - 0.5, x1=s_ - 0.5 + wmax * float(pr["prof"][j]) / pm, y0=lo_, y1=hi_, fillcolor=col, line=dict(width=0), layer="below",
+            _ashape(type="rect", x0=s_ - 0.5, x1=s_ - 0.5 + wmax * float(pr["prof"][j]) / pm, y0=lo_, y1=hi_, fillcolor=col, line=dict(width=0), layer="below",
                           row=1, col=1)
         xl = [lab[s_], lab[e_]]
         for lvl, nm, colr, dash, w_ in [(pr["poc"], "POC", "#ffd700", "solid", 1.6), (pr["vah"], "VAH", "#ffd700", "dot", 1), (pr["val"], "VAL", "#ffd700", "dot", 1)] + \
@@ -12374,7 +12497,7 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
         if e["entry"] < i0 or e["flip"] < i0 - 1 or e["entry"] >= n1:
             continue
         f_, k_ = pos.get(e["flip"], 0), pos.get(e["entry"], 0)
-        fig.add_shape(type="rect", x0=f_ - 0.45, x1=k_ + 0.45, y0=e["lo"], y1=e["hi"], line=dict(color="#ffee58", width=1, dash="dot"), fillcolor="rgba(255,238,88,0.08)", row=1, col=1)
+        _ashape(type="rect", x0=f_ - 0.45, x1=k_ + 0.45, y0=e["lo"], y1=e["hi"], line=dict(color="#ffee58", width=1, dash="dot"), fillcolor="rgba(255,238,88,0.08)", row=1, col=1)
         up = e["side"] == 1
         fig.add_trace(go.Scatter(x=[lab[k_]], y=[e["px"]], mode="markers", showlegend=False, marker=dict(symbol="triangle-up" if up else "triangle-down", size=13,
                                  color="#00e676" if up else "#ff1744", line=dict(width=1, color="#fff")),
@@ -12426,6 +12549,7 @@ def fp_figure(df, X, P, fp, tf, show_bars=150, cells_n=0, prof_days=3, reset_cd=
                     lo_, hi_ = min(lo_, v_), max(hi_, v_)
         pad = (hi_ - lo_) * 0.12 or 1.0
         fig.update_yaxes(range=[lo_ - pad, hi_ + pad], row=1, col=1)
+    fig.update_layout(shapes=list(fig.layout.shapes) + _shp)
     return brighten(fig)
 
 
@@ -13474,7 +13598,7 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17 = st.tabs(["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17 = st.tabs(key="main_tabs", on_change="rerun", tabs=["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
                                                             "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups",
                                                             "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI"])
@@ -13493,9 +13617,9 @@ def main():
     with t7:
         tabrun("Straddle analysis", tab_straddle, cfg)
     with t8:
-        tabrun("Rule of 16", tab_rule16, cfg)
+        lazy_tab("Rule of 16", t8, tab_rule16, cfg)
     with t9:
-        tabrun("Option probability", tab_optprob, cfg)
+        lazy_tab("Option probability", t9, tab_optprob, cfg)
     with t10:
         tabrun("Short covering", tab_scv, cfg)
     with t11:
@@ -13507,7 +13631,7 @@ def main():
     with t14:
         tabrun("Similar setups", tab_similar, cfg)
     with t15:
-        tabrun("Footprint", tab_footprint, cfg)
+        lazy_tab("Footprint", t15, tab_footprint, cfg)
     with t16:
         tabrun("OI & IV chain", tab_oichain, cfg)
     with t17:
