@@ -5196,7 +5196,7 @@ def cb_start(cfg):
         L["err"] = bad
         logmsg(L, bad)
         return
-    L.update(running=True, cfg=copy.deepcopy(cfg), last_sig_ts=None, armed={}, fired=False, err=None, first=True,
+    L.update(running=True, skip_left=0, skip_n=0, skip_refire=None, cfg=copy.deepcopy(cfg), last_sig_ts=None, armed={}, fired=False, err=None, first=True,
              started=pd.Timestamp.now(tz=IST), pos=None, pos2=None, st=None)
     if cfg["strategy"] == STRADDLE:
         L["cfg"]["prem_native"] = True
@@ -5218,6 +5218,46 @@ def st_cycle_total(L):
             tot += pos_pnl(p, float(p.get("px", L["ltp"])))[0]
     cy["hi"], cy["lo"] = max(cy["hi"], tot), min(cy["lo"], tot)
     return tot
+
+
+SKIP_MODES = ["Option 1 - skip X trades after a profit, Y trades after a loss", "Option 2 - skip N trades after every profit trade"]
+
+
+def skip_rule():
+    """(skip after a profit, skip after a loss) from the Live tab's 'skip trades' settings, or None when the filter is off."""
+    ss = st.session_state
+    if not ss.get("lv_skip_on"):
+        return None
+    if str(ss.get("lv_skip_mode", SKIP_MODES[0])).startswith("Option 2"):
+        return int(ss.get("lv_skip_n", 1)), 0
+    return int(ss.get("lv_skip_a", 1)), int(ss.get("lv_skip_b", 0))
+
+
+def skip_active(cfg):
+    """Live trading with real Dhan orders (paper mode only when the extra tick-box is on)."""
+    return skip_rule() is not None and (bool(cfg.get("dhan_orders")) or bool(st.session_state.get("lv_skip_paper")))
+
+
+def skip_outcome(L, net):
+    """A trade just finished (net PnL): decide how many of the next trades are skipped."""
+    r = skip_rule()
+    L["skip_left"] = 0
+    if r is not None:
+        L["skip_left"] = r[0] if net > 0 else r[1]
+        if L["skip_left"] > 0:
+            logmsg(L, f"Skip filter: last trade {'profit' if net > 0 else 'loss'} ({net:+,.2f}) -> the next {L['skip_left']} trade(s) will be skipped")
+
+
+def skip_gate(L, cfg, X, i):
+    """True = do not take this strategy signal (counts as one skipped trade)."""
+    if not skip_active(cfg) or L.get("skip_left", 0) <= 0:
+        return False
+    L["skip_left"] -= 1
+    L["skip_n"] = L.get("skip_n", 0) + 1
+    L["skip_refire"] = X.t[i] if cfg["sp"].get(cfg["strategy"], {}).get("repeat") else None
+    logmsg(L, f"Trade SKIPPED by the skip filter ({L['skip_left']} more to skip)")
+    alert_push("level", f"{cfg['sym']}: trade skipped by the skip filter ({L['skip_left']} left)")
+    return True
 
 
 def st_avg_now(L):
@@ -5330,6 +5370,10 @@ def close_position(L, price, reason, slot="pos"):
             r_["Combined Highest PnL"], r_["Combined Lowest PnL"] = round(cy["hi"], 2), round(cy["lo"], 2)
     L["trades"].append(rec)
     L[slot] = None
+    if not p.get("leg"):
+        skip_outcome(L, float(rec["Net PnL"]))
+    elif not live_positions(L):
+        skip_outcome(L, sum(float(r_["Net PnL"]) for r_ in L["cyc"]["recs"]))
     if p.get("leg") and not live_positions(L):
         L["cyc"] = {"closed": 0.0, "hi": 0.0, "lo": 0.0, "recs": []}
         L["avg"] = None
@@ -5674,20 +5718,27 @@ def live_tick(L):
     if not L["running"]:
         return
     if cfg["strategy"] == STRADDLE:                          # BUY CE + BUY PE (both long premium) opened together, immediately
+        if L.get("skip_refire") is not None and X.t[i] > L["skip_refire"]:
+            L["fired"], L["skip_refire"] = False, None
         if not live_positions(L) and not L["fired"]:
             L["fired"] = True
+            if skip_gate(L, cfg, X, i):
+                return
             st_open(L, cfg, X, ltp, pd.Timestamp.now(tz=IST))
             live_enter(L, cfg, X, 1, ltp, i, "pos", leg="CE")
             live_enter(L, cfg, X, 1, ltp, i, "pos2", leg="PE")
             st_avg_init(L, cfg)
     elif L["pos"] is None and not st.session_state.get("lv_manual_only"):
+        if L.get("skip_refire") is not None and X.t[i] > L["skip_refire"]:
+            L["fired"], L["skip_refire"] = False, None
         if cfg["strategy"] in IMMEDIATE:
             side = immediate_live(L, cfg, X, ltp)
-            if side:
+            if side and not skip_gate(L, cfg, X, i):
                 live_enter(L, cfg, X, side, ltp, i)
         elif i >= 1 and sig[i] != 0 and (L["last_sig_ts"] is None or X.t[i] > L["last_sig_ts"]):
             L["last_sig_ts"] = X.t[i]                        # signal on candle N → enter now (start of N+1)
-            live_enter(L, cfg, X, int(sig[i]), ltp, i)
+            if not skip_gate(L, cfg, X, i):
+                live_enter(L, cfg, X, int(sig[i]), ltp, i)
 
 
 def _nz(v):
@@ -6076,6 +6127,31 @@ def live_click_level():
     return live_state().get("_click")
 
 
+def live_skip_ui():
+    ss = st.session_state
+    st.checkbox("⏭ Skip trades after a profit / loss (live trading with Dhan orders)", key="lv_skip_on", value=False,
+                help="Off by default. Only strategy entries are skipped - manual orders from the ticket are never skipped. Backtests are not affected.")
+    if not ss.get("lv_skip_on"):
+        return
+    L = ss.get("live") or {}
+    c = st.columns([3, 1, 1])
+    c[0].selectbox("Skip rule", SKIP_MODES, key="lv_skip_mode")
+    if str(ss.get("lv_skip_mode", SKIP_MODES[0])).startswith("Option 2"):
+        c[1].number_input("N trades skipped after each profit", min_value=0, max_value=50, value=1, step=1, key="lv_skip_n")
+        st.caption("After every profitable trade the next N signals are skipped. After a loss the very next signal is taken immediately. "
+                   "N=1 -> take, skip, take, skip ... while trades are profitable; N=2 -> after a profit skip two trades.")
+    else:
+        c[1].number_input("X skipped after a profit", min_value=0, max_value=50, value=1, step=1, key="lv_skip_a")
+        c[2].number_input("Y skipped after a loss", min_value=0, max_value=50, value=0, step=1, key="lv_skip_b")
+        st.caption("Defaults: profit -> skip the next 1 trade then take the following one; loss -> take the next trade immediately (Y=0). "
+                   "Set Y above 0 to also cool off after losses.")
+    st.checkbox("Also apply in paper mode (no Dhan orders) - for testing the rule", key="lv_skip_paper", value=False)
+    if not (L.get("cfg") or {}).get("dhan_orders") and not ss.get("lv_skip_paper"):
+        st.info("Dhan orders are off, so this is paper mode and nothing is skipped. Tick the box above to test the rule on paper trades.")
+    st.caption(f"Skip status: **{L.get('skip_left', 0)}** trade(s) still to skip · **{L.get('skip_n', 0)}** skipped so far. "
+               "A 'trade' is a finished position (a straddle / strangle counts as one trade: both legs together). Profit = net PnL above zero.")
+
+
 def live_order_ui(L, cfg, ltp):
     """Buy / sell right now with stop-loss, target(s) and quantity set BEFORE entering (like a broker order ticket)."""
     ss = st.session_state
@@ -6403,6 +6479,7 @@ def tab_live(cfg):
     c2.button("⏹ Stop (square off & stop)", on_click=cb_stop, disabled=not L["running"], key="lv_stop")
     c3.button("✖ Manual square-off", on_click=cb_square, disabled=not (L["running"] and live_positions(L)), key="lv_sq")
     st.checkbox("🖐 Manual mode: the strategy will not open trades by itself (use the order ticket below the chart summary)", key="lv_manual_only")
+    live_skip_ui()
     if cfg["dhan_orders"]:
         with st.expander("Dhan security ids (verify before trading)", expanded=True):
             if st.button("Resolve security ids now", key="lv_resolve"):
