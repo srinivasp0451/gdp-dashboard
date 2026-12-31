@@ -5360,6 +5360,72 @@ def st_cycle_total(L):
 SKIP_MODES = ["Option 1 - skip X trades after a profit, Y trades after a loss", "Option 2 - skip N trades after every profit trade"]
 
 
+GL_BASIS = ["PnL (₹)", "Points"]
+
+
+def gl_rule():
+    """Settings of the profit / loss give-back exit from the Live tab, or None when it is off."""
+    ss = st.session_state
+    if not ss.get("lv_gl_on"):
+        return None
+    return dict(basis=ss.get("lv_gl_basis", GL_BASIS[0]), pp_on=bool(ss.get("lv_gl_pp_on", True)), pp=float(ss.get("lv_gl_pp", 50.0)),
+                pa_on=bool(ss.get("lv_gl_pa_on", True)), pa=float(ss.get("lv_gl_pa", 500.0)),
+                lp_on=bool(ss.get("lv_gl_lp_on", True)), lp=float(ss.get("lv_gl_lp", 50.0)),
+                la_on=bool(ss.get("lv_gl_la_on", True)), la=float(ss.get("lv_gl_la", 500.0)),
+                arm_p=float(ss.get("lv_gl_arm_p", 0.0)), arm_l=float(ss.get("lv_gl_arm_l", 0.0)))
+
+
+def _gl_upd(d, v):
+    d["hi"] = v if d.get("hi") is None else max(d["hi"], v)                      # highest value (best profit)
+    d["lo"] = v if d.get("lo") is None else min(d["lo"], v)                      # lowest value (worst loss)
+    if v > 0:
+        d["pmin"] = v if d.get("pmin") is None else min(d["pmin"], v)            # lowest profit seen
+        d["lmin"] = None                                                         # a new loss episode starts at the next loss
+    elif v < 0:
+        d["nmax"] = v if d.get("nmax") is None else max(d["nmax"], v)            # lowest loss seen (closest to zero)
+        d["lmin"] = -v if d.get("lmin") is None else min(d["lmin"], -v)          # smallest loss of the CURRENT loss episode
+    else:
+        d["lmin"] = None
+
+
+def gl_update(E, g, pts, q):
+    """Track highest / lowest profit and loss (₹ and points) of an open position; restarts when the quantity changes (add / partial exit)."""
+    if E.get("q") != q:
+        E.clear()
+        E["q"] = q
+    _gl_upd(E.setdefault("g", {}), g)
+    _gl_upd(E.setdefault("p", {}), pts)
+
+
+def gl_reason(E, g, pts, R):
+    """Why the give-back rules say 'exit now' (text), or None."""
+    k, v, unit = ("g", g, "₹") if R["basis"] == GL_BASIS[0] else ("p", pts, "pts")
+    d = E.get(k) or {}
+    hi, lm = d.get("hi"), d.get("lmin")
+    if hi is not None and hi > 0 and hi >= R["arm_p"] and v < hi:
+        drop = hi - v
+        if R["pp_on"] and drop / hi * 100 >= R["pp"]:
+            return f"Profit fell {drop / hi * 100:.1f}% from its peak ({unit} {hi:,.2f} -> {v:,.2f})"
+        if R["pa_on"] and drop >= R["pa"]:
+            return f"Profit fell {unit} {drop:,.2f} from its peak ({hi:,.2f} -> {v:,.2f})"
+    if v < 0 and lm is not None and lm > 0 and lm >= R["arm_l"]:
+        wid = -v - lm
+        if wid > 0 and R["lp_on"] and wid / lm * 100 >= R["lp"]:
+            return f"Loss grew {wid / lm * 100:.1f}% from its lowest ({unit} {lm:,.2f} -> {-v:,.2f})"
+        if wid > 0 and R["la_on"] and wid >= R["la"]:
+            return f"Loss grew {unit} {wid:,.2f} from its lowest ({lm:,.2f} -> {-v:,.2f})"
+    return None
+
+
+def gl_fields(E):
+    """History columns from a position's tracked extremes."""
+    g, p = E.get("g") or {}, E.get("p") or {}
+    r = lambda x: None if x is None else round(float(x), 2)  # noqa
+    return {"Highest Profit": r(max(g["hi"], 0.0) if g.get("hi") is not None else None), "Lowest Profit": r(g.get("pmin")),
+            "Highest Loss": r(min(g["lo"], 0.0) if g.get("lo") is not None else None), "Lowest Loss": r(g.get("nmax")),
+            "Highest Points": r(p.get("hi")), "Lowest Points": r(p.get("lo"))}
+
+
 def skip_rule():
     """(skip after a profit, skip after a loss) from the Live tab's 'skip trades' settings, or None when the filter is off."""
     ss = st.session_state
@@ -5464,6 +5530,11 @@ def st_cycle_check(L, cfg):
                 why = f"Straddle average SL hit (avg {a:,.2f} <= {A['sl']:,.2f})"
             elif A["tgt"] is not None and not A["tgt_disp"] and a >= A["tgt"]:
                 why = f"Straddle average target hit (avg {a:,.2f} >= {A['tgt']:,.2f})"
+    R_ = gl_rule()
+    gl_update(L["cyc"].setdefault("ext", {}), tot, tot, sum(x["qty"] for x in (L.get("pos"), L.get("pos2")) if x))
+    if why is None and R_:
+        why = gl_reason(L["cyc"]["ext"], tot, tot, R_)
+        why = ("Give-back exit (combined): " + why) if why else None
     if why is None and P.get("pnl_on"):
         if P.get("loss_on", True) and tot <= -abs(float(P.get("loss_amt", 1000.0))):
             why = f"Straddle PnL loss limit (-{abs(float(P.get('loss_amt', 1000.0))):,.0f})"
@@ -5505,6 +5576,7 @@ def close_position(L, price, reason, slot="pos"):
         cy["recs"].append(rec)
         for r_ in cy["recs"]:
             r_["Combined Highest PnL"], r_["Combined Lowest PnL"] = round(cy["hi"], 2), round(cy["lo"], 2)
+    rec.update(gl_fields(p.get("ext") or {}))
     L["trades"].append(rec)
     L[slot] = None
     if not p.get("leg"):
@@ -5813,9 +5885,16 @@ def live_tick(L):
                 close_position(L, px, "Expiry square-off", slot)
                 continue
             Xl = st_leg_ctx(X, cfg, pos["leg"], s_["K"][pos["leg"]], s_["exp"], s_["iv"])
+        _g, _pt = pos_pnl(pos, px)
+        gl_update(pos.setdefault("ext", {}), _g, _pt, sum(x[1] for x in pos_legs(pos)))
         if pos.get("leg"):
-            _g = pos_pnl(pos, px)[0]
             pos["pk"], pos["tr"] = max(pos.get("pk", _g), _g), min(pos.get("tr", _g), _g)
+        else:
+            _R = gl_rule()
+            _why = gl_reason(pos["ext"], _g, _pt, _R) if _R else None
+            if _why:
+                close_position(L, px, "Give-back exit: " + _why, slot)
+                continue
         don, dmin, dmax = dur_cfg(cfg)
         el = mkt_seconds(pos["t_entry"], now_, cfg["sym"]) if don else 0.0
         hold = don and el < dmin                              # inside the minimum holding time: no exit yet
@@ -6292,6 +6371,46 @@ def live_skip_ui():
                "A 'trade' is a finished position (a straddle / strangle counts as one trade: both legs together). Profit = net PnL above zero.")
 
 
+def live_giveback_ui():
+    ss = st.session_state
+    st.checkbox("📉 Exit when profit falls back from its peak / loss grows from its lowest", key="lv_gl_on", value=False,
+                help="Off by default. Applies to the open position (a straddle / strangle is judged on its combined PnL; its leg-wise points are not used - rupees are). "
+                     "Manual and strategy trades are both covered. The exit happens at the live price, whichever rule fires first.")
+    if not ss.get("lv_gl_on"):
+        return
+    st.selectbox("Measure in", GL_BASIS, key="lv_gl_basis", help="PnL = rupees (gross, before charges); Points = price points per unit.")
+    u = "₹" if ss.get("lv_gl_basis", GL_BASIS[0]) == GL_BASIS[0] else "points"
+    a = st.columns(4)
+    a[0].checkbox("Profit fell by % from the highest", key="lv_gl_pp_on", value=True)
+    a[0].number_input("% of the highest profit", min_value=0.1, max_value=100.0, value=50.0, step=5.0, key="lv_gl_pp")
+    a[1].checkbox(f"Profit fell by {u} from the highest", key="lv_gl_pa_on", value=True)
+    a[1].number_input(f"{u} below the highest profit", min_value=0.0, value=500.0, step=50.0, key="lv_gl_pa")
+    a[2].checkbox("Loss grew by % from the lowest loss", key="lv_gl_lp_on", value=True)
+    a[2].number_input("% above the lowest loss", min_value=0.1, value=50.0, step=5.0, key="lv_gl_lp")
+    a[3].checkbox(f"Loss grew by {u} from the lowest loss", key="lv_gl_la_on", value=True)
+    a[3].number_input(f"{u} above the lowest loss", min_value=0.0, value=500.0, step=50.0, key="lv_gl_la")
+    b = st.columns(2)
+    b[0].number_input(f"Profit rules start once the highest profit has reached ({u})", min_value=0.0, value=0.0, step=10.0, key="lv_gl_arm_p")
+    b[1].number_input(f"Loss rules start once the lowest loss has reached ({u})", min_value=0.0, value=0.0, step=10.0, key="lv_gl_arm_l")
+    st.caption("Highest profit = best PnL reached. Lowest loss = the smallest loss seen in the current loss spell (it restarts after the trade turns profitable). "
+               "Example: lowest loss ₹100 and the loss now ₹150 -> loss grew 50%. Quantity changes (add / partial exit) restart the tracking.")
+
+
+def live_ext_ui(E, title="Trade extremes (since entry)"):
+    g, p = E.get("g") or {}, E.get("p") or {}
+    if not g:
+        return
+    f = lambda d, k: "-" if d.get(k) is None else f"{d[k]:+,.2f}"  # noqa
+    st.caption(f"📊 {title}")
+    m = st.columns(6)
+    m[0].metric("Highest profit", f"₹{max(g['hi'], 0):,.2f}", f"{max(p['hi'], 0):,.2f} pts")
+    m[1].metric("Lowest profit", "-" if g.get("pmin") is None else f"₹{g['pmin']:,.2f}", "-" if p.get("pmin") is None else f"{p['pmin']:,.2f} pts")
+    m[2].metric("Highest loss", f"₹{min(g['lo'], 0):,.2f}", f"{min(p['lo'], 0):,.2f} pts")
+    m[3].metric("Lowest loss", "-" if g.get("nmax") is None else f"₹{g['nmax']:,.2f}", "-" if p.get("nmax") is None else f"{p['nmax']:,.2f} pts")
+    m[4].metric("Highest points", f"{p['hi']:+,.2f}")
+    m[5].metric("Lowest points", f"{p['lo']:+,.2f}")
+
+
 def live_order_ui(L, cfg, ltp):
     """Buy / sell right now with stop-loss, target(s) and quantity set BEFORE entering (like a broker order ticket)."""
     ss = st.session_state
@@ -6540,6 +6659,8 @@ def live_panel():
             m_[2].metric("Average SL", "-" if A_["sl"] is None else f"{A_['sl']:,.2f}")
             m_[3].metric("Average target" + (" (display)" if A_["tgt_disp"] else ""), "-" if A_["tgt"] is None else f"{A_['tgt']:,.2f}")
             m_[4].markdown(f"Combined PnL %  \n### :{col_}[{pct_:+.2f}%]  \n:{col_}[₹{tot_:+,.2f}]")
+        if cy_ and cy_.get("ext") and poss:
+            live_ext_ui(cy_["ext"], "Combined straddle extremes (₹ = points here)")
         if cy_ and poss:
             st.markdown(f"**This cycle - combined PnL:** now {st_cycle_total(L):+,.2f} · highest {cy_['hi']:+,.2f} · lowest {cy_['lo']:+,.2f} (₹, before charges)")
         ldf = pd.DataFrame(legs)
@@ -6558,6 +6679,7 @@ def live_panel():
         d[2].metric("Distance to SL", "—" if pos["sl"] is None else _nz(pos["side"] * (ltp - pos["sl"])))
         d[3].metric("Distance to target", "—" if pos["tgt"] is None else _nz(pos["side"] * (pos["tgt"] - ltp)))
         d[4].metric("Duration", str(pd.Timestamp.now(tz=IST) - pd.Timestamp(pos["t_entry"])).split(".")[0])
+        live_ext_ui(pos.get("ext") or {})
         _v = L.get("view")
         if _v and pos["sl"] is not None and pos["tgt"] is not None and not pos.get("tgt_disp"):
             _pp = pop_trade(_v["df"], cfg["tf"], pos["side"], avg_e, pos["sl"], pos["tgt"])
@@ -6620,6 +6742,7 @@ def tab_live(cfg):
     c3.button("✖ Manual square-off", on_click=cb_square, disabled=not (L["running"] and live_positions(L)), key="lv_sq")
     st.checkbox("🖐 Manual mode: the strategy will not open trades by itself (use the order ticket below the chart summary)", key="lv_manual_only")
     live_skip_ui()
+    live_giveback_ui()
     if cfg["dhan_orders"]:
         with st.expander("Dhan security ids (verify before trading)", expanded=True):
             if st.button("Resolve security ids now", key="lv_resolve"):
@@ -6697,8 +6820,8 @@ def history_panel():
     show_metrics({k: m[k] for k in ["Total trades", "Winning trades", "Losing trades", "Accuracy %", "Points won",
                                     "Points lost", "Net points", "PnL before charges", "Total charges", "PnL after charges"]})
     cols = ["Entry Time (IST)", "Exit Time (IST)", "Ticker", "Timeframe", "Strategy", "Leg", "Recommendation", "Entry Price",
-            "Exit Price", "Highest Price", "Lowest Price", "Highest PnL", "Lowest PnL", "Combined Highest PnL", "Combined Lowest PnL",
-            "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL", "Duration", "Exit Reason"]
+            "Exit Price", "Highest Price", "Lowest Price", "Highest PnL", "Lowest PnL", "Highest Profit", "Lowest Profit", "Highest Loss", "Lowest Loss", "Highest Points", "Lowest Points",
+            "Combined Highest PnL", "Combined Lowest PnL", "Points", "Return %", "Net Return %", "Qty", "Adds", "PnL", "Charges", "Net PnL", "Duration", "Exit Reason"]
     st.dataframe(style_pnl(tr[[c for c in cols if c in tr.columns]].iloc[::-1], ["Points", "Return %", "Net Return %", "PnL", "Net PnL", "Highest PnL", "Lowest PnL",
                                                                                    "Combined Highest PnL", "Combined Lowest PnL"]), hide_index=True, **STRETCH)
     downloads(tr, "live_trades", "hist")
