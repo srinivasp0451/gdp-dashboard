@@ -455,6 +455,7 @@ class Ctx:
         s.l, s.c = df["low"].to_numpy(float), df["close"].to_numpy(float)
         s.v = df["volume"].to_numpy(float)
         s.oi = df["oi"].to_numpy(float) if "oi" in df else None
+        s.strat_tgt, s.sym = None, ""
         s.strat_sl, s.strat_rr = None, None       # set by strategies that supply their own SL (+ auto reward:risk target)
         s.hl2, s.hlc3 = (s.h + s.l) / 2, (s.h + s.l + s.c) / 3
         s.dates = np.array(s.t.date)
@@ -950,6 +951,45 @@ def st_pdhl(X, p):
         dh, dl = prv(X.h), prv(X.l)
     return S(X.n, xup(X.c, dh), xdn(X.c, dl)), {"Prev high": (dh, 1), "Prev low": (dl, 1)}, \
         {"Close − Prev high": X.c - dh, "Close − Prev low": X.c - dl}
+
+
+DRB_NAME = "Daily Range Breakout (DRB)"
+DRB_SCHEMA = [("days", "Range = high / low of the last N completed days", 1), ("buf", "Buffer beyond the range (points)", 0.0),
+              ("confirm", "Breakout confirmed by", ["Candle close beyond the level", "Price touches the level"]),
+              ("once", "Only the first breakout per side per day", True)]
+
+
+def drb_levels(X, p):
+    """High / low of the last N COMPLETED days, per bar (the current day is never part of its own range)."""
+    n_ = max(int(p.get("days", 1)), 1)
+    if TF_MIN.get(X.tf, 1) >= 1440:
+        hi = pd.Series(X.h).rolling(n_).max().shift(1).to_numpy()
+        lo = pd.Series(X.l).rolling(n_).min().shift(1).to_numpy()
+        return hi, lo
+    dh, dl = pd.Series(X.h).groupby(X.dates).max(), pd.Series(X.l).groupby(X.dates).min()
+    hi = dh.rolling(n_).max().shift(1).reindex(X.dates).to_numpy()
+    lo = dl.rolling(n_).min().shift(1).reindex(X.dates).to_numpy()
+    return hi, lo
+
+
+def st_drb(X, p):
+    hi, lo = drb_levels(X, p)
+    up, dn = hi + float(p.get("buf", 0.0)), lo - float(p.get("buf", 0.0))
+    with np.errstate(invalid="ignore"):
+        if str(p.get("confirm", "")).startswith("Price touches"):
+            lg, sh = (X.h >= up) & (prv(X.h) < prv(up)), (X.l <= dn) & (prv(X.l) > prv(dn))
+            lg, sh = lg | ((X.h >= up) & np.isnan(prv(up))), sh | ((X.l <= dn) & np.isnan(prv(dn)))
+        else:
+            lg, sh = xup(X.c, up), xdn(X.c, dn)
+    lg, sh = np.asarray(lg & np.isfinite(up), bool), np.asarray(sh & np.isfinite(dn), bool)
+    if p.get("once", True):
+        for m in (lg, sh):
+            seen = set()
+            for i in np.flatnonzero(m):
+                if X.dates[i] in seen:
+                    m[i] = False
+                seen.add(X.dates[i])
+    return S(X.n, lg, sh), {"DRB high": (up, 1), "DRB low": (dn, 1)}, {"Close − DRB high": X.c - up, "Close − DRB low": X.c - dn}
 
 
 def st_fvg_retest(X, p):
@@ -1727,6 +1767,7 @@ STRATS = {
     "ROC Zero Cross": (st_roc, [("n", "Length", 12)]),
     "Squeeze Release": (st_squeeze, [("len", "Length", 20)]),
     "Prev Day High/Low Breakout": (st_pdhl, []),
+    DRB_NAME: (st_drb, DRB_SCHEMA),
     "FVG Retest": (st_fvg_retest, [("max", "Max active zones", 20)]),
     "Liquidity Sweep Reversal": (st_liqsweep, []),
     "Volume Breakout": (st_volbreak, [("len", "Volume avg length", 20), ("mult", "Volume × avg", 2.0)]),
@@ -2087,6 +2128,11 @@ STRATS[FP_NAME] = (st_footprint, FP_SCHEMA)
 
 ACT = ["Buy", "Sell", "None"]
 STRADDLE = "Straddle / Strangle (CE + PE)"
+VIX_NAME = "VIX Range (Rule of 16)"
+VIX_EMODES = ["Either: % of range OR points (whichever is reached first)", "% of range only", "Points only", "Both: % of range AND points"]
+VIX_XMODES = ["Near the range end (minus buffer)", "Before the nearest round number"]
+VIX_AUTO_PTS = {"^NSEI": 120.0, "^BSESN": 375.0}              # default absolute trigger (points) for Nifty / Sensex; others use VIX_AUTO_PCT of the reference
+VIX_AUTO_PCT = 0.47
 AVG_SL_MODES = ["Fixed points", "Fixed percentage", "Trailing SL (points behind the peak)", "Trailing SL stepwise (jumps)", "Trailing SL smooth after activation"]
 AVG_TG_MODES = ["Fixed points", "Fixed percentage", "Trailing target (display only)"]
 IMMEDIATE = {
@@ -2097,6 +2143,15 @@ IMMEDIATE = {
     "Price % Threshold": [("ref", "Reference", ["Previous close", "Session open", "Custom price"]), ("ref_px", "Custom reference", 0.0),
                           ("up_pct", "Up %", 1.0), ("up_act", "On up move", ["Buy", "Sell", "None"]),
                           ("dn_pct", "Down %", 1.0), ("dn_act", "On down move", ["Sell", "Buy", "None"])],
+    VIX_NAME: [("ref", "Reference price (centre of the range)", ["Previous close", "Session open", "Custom price"]), ("ref_px", "Custom reference price", 0.0),
+               ("ivsrc", "Volatility (VIX) source", ["Auto: India VIX previous close of each day", "Manual value"]),
+               ("vix", "Manual VIX % (also the fallback when the auto data is missing)", 16.0),
+               ("div", "Rule-of-16 divisor: daily range % = VIX ÷ this", 16.0), ("rmult", "Range multiple (1 = ±1 range)", 1.0),
+               ("emode", "Enter when the move in favour is", VIX_EMODES), ("epct", "Minimum move in favour (% of the range)", 60.0),
+               ("epts", "Minimum move in favour (points; 0 = auto: Nifty 120, Sensex 375, others 0.47% of the reference)", 0.0),
+               ("up_act", "On up move", ["Buy", "Sell", "None"]), ("dn_act", "On down move", ["Sell", "Buy", "None"]),
+               ("tgt_on", "Exit with the VIX target (ignores the Target dropdown; the SL still comes from the SL dropdown. If price is already past that level, the Target dropdown is used for that trade)", True),
+               ("xmode", "VIX target", VIX_XMODES), ("xbuf", "Buffer before the level (points)", 20.0), ("rstep", "Round number step (points)", 100.0)],
     STRADDLE: [("kind", "Mode", ["Straddle (ATM CE + ATM PE)", "Strangle (OTM CE + OTM PE)"]),
                ("otm", "Strangle: strikes OTM on each side", 2), ("repeat", "Re-enter after both legs exit", False),
                ("cycle", "Expiry cycle", ["Weekly", "Monthly"]),
@@ -2106,6 +2161,76 @@ IMMEDIATE = {
 }
 STRAT_NAMES = list(IMMEDIATE.keys()) + list(STRATS.keys()) + ["Hybrid"]
 _ACT = {"Buy": 1, "Sell": -1, "None": 0}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def vix_daily_closes():
+    """India VIX daily closes {date: close}, or {} when Yahoo has nothing (the strategy then uses the manual VIX value)."""
+    df, _ = _yf_history(R16_VIX, "1d", period="10y")
+    if df is None or "Close" not in df:
+        return {}
+    c = df["Close"].dropna()
+    idx = c.index.tz_convert(IST) if getattr(c.index, "tz", None) is not None else c.index
+    return {t.date(): float(v) for t, v in zip(idx, c)}
+
+
+def vix_for_bars(X, p):
+    """VIX (%) per bar = the previous trading day's India VIX close (what the Rule of 16 uses), or the manual value."""
+    man = float(p.get("vix", 16.0))
+    if str(p.get("ivsrc", "")).startswith("Manual"):
+        return np.full(X.n, man)
+    h = vix_daily_closes()
+    if not h:
+        X.warn.append("India VIX history could not be fetched - the manual VIX value is used for the VIX strategy")
+        return np.full(X.n, man)
+    ds = sorted(h)
+    arr = np.array([h[d] for d in ds])
+    keys = np.array(ds, dtype="datetime64[D]")
+    pos = np.searchsorted(keys, np.array(X.dates, dtype="datetime64[D]"), side="left") - 1      # last VIX date strictly before the bar's day
+    return np.where(pos >= 0, arr[np.clip(pos, 0, len(arr) - 1)], man)
+
+
+def vix_plan(X, p):
+    """Per bar: reference, range (points), trigger distance, up / down trigger levels.  Memoised per parameter set."""
+    def f():
+        n = X.n
+        if p["ref"] == "Previous close":
+            ref = pd.Series(X.c).groupby(X.dates).last().shift(1).reindex(X.dates).to_numpy()
+        elif p["ref"] == "Session open":
+            ref = pd.Series(X.o).groupby(X.dates).first().reindex(X.dates).to_numpy()
+        else:
+            ref = np.full(n, p["ref_px"] if p["ref_px"] > 0 else np.nan)
+        vix = vix_for_bars(X, p)
+        rng = ref * (vix / max(float(p["div"]), 1e-9) / 100.0) * float(p["rmult"])
+        pts = float(p["epts"])
+        sym = str(getattr(X, "sym", "") or "")
+        auto = np.full(n, VIX_AUTO_PTS.get(sym, np.nan))
+        auto = np.where(np.isnan(auto), np.round(ref * VIX_AUTO_PCT / 100.0 / 5.0) * 5.0, auto)
+        a_pts = np.full(n, pts) if pts > 0 else auto
+        pc = rng * float(p["epct"]) / 100.0
+        m = p["emode"]
+        trig = np.minimum(pc, a_pts) if m.startswith("Either") else pc if m.startswith("%") else a_pts if m.startswith("Points") else np.maximum(pc, a_pts)
+        return dict(ref=ref, vix=vix, rng=rng, trig=trig, up=ref + trig, dn=ref - trig)
+    return X._memo(("vix", tuple(sorted((k, str(v)) for k, v in p.items()))), f)
+
+
+def vix_target_fn(X, p):
+    """-> f(side, entry, i) giving the VIX target price for a trade opened at bar i (None when it is not usable)."""
+    pl = vix_plan(X, p)
+    buf, step = float(p["xbuf"]), max(float(p["rstep"]), 1e-9)
+
+    def f(side, entry, i):
+        if not np.isfinite(pl["ref"][i]) or not np.isfinite(pl["rng"][i]):
+            return None
+        if p["xmode"].startswith("Near"):
+            t = pl["ref"][i] + side * pl["rng"][i] - side * buf
+        else:
+            t = (math.floor(entry / step) + 1) * step if side == 1 else (math.ceil(entry / step) - 1) * step
+            if side * (t - side * buf - entry) <= 0:                      # too close to the round number: use the next one
+                t += side * step
+            t = t - side * buf
+        return float(t) if side * (t - entry) > 0 else None
+    return f
 
 
 def thr_levels(X, name, p):
@@ -2124,6 +2249,9 @@ def thr_levels(X, name, p):
         else:
             ref = np.full(n, p["ref_px"] if p["ref_px"] > 0 else np.nan)
         return ref * (1 + p["up_pct"] / 100), _ACT[p["up_act"]], ref * (1 - p["dn_pct"] / 100), _ACT[p["dn_act"]]
+    if name == VIX_NAME:
+        pl = vix_plan(X, p)
+        return pl["up"], _ACT[p["up_act"]], pl["dn"], _ACT[p["dn_act"]]
     return nan, 0, nan, 0
 
 
@@ -2256,9 +2384,12 @@ def build_signals(X, cfg, start):
     name, P = cfg["strategy"], cfg["sp"]
     px = None
     info, gap = {}, {}
-    X.strat_sl, X.strat_rr = None, None
+    X.strat_sl, X.strat_rr, X.strat_tgt = None, None, None
+    X.sym = cfg.get("sym", "")
     if name in IMMEDIATE:
         sig, px = immediate_signals(X, name, P[name], start)
+        if name == VIX_NAME and P[name].get("tgt_on") and not cfg.get("flip"):
+            X.strat_tgt = vix_target_fn(X, P[name])
     elif name == "Hybrid":
         sel = cfg["hy"]["sel"] or []
         if not sel:
@@ -2510,6 +2641,11 @@ def open_pos(cfg, side, entry, X, i_sig, t_entry, qty=None):
     tg, disp = init_tgt(cfg, side, entry, sl, X, i_sig, q)
     if own and X.strat_rr is not None:
         tg, disp = entry + side * float(X.strat_rr) * abs(entry - sl), False
+    stg = getattr(X, "strat_tgt", None)
+    if stg is not None:                        # strategy-defined target (VIX range end / round number): replaces the Target dropdown
+        v = stg(int(side), float(entry), min(i_sig, X.n - 1))
+        if v is not None:
+            tg, disp = v, False
     i = i_sig
     a = _atr_at(cfg, X, i)
     R = abs(entry - sl) if sl is not None else (a or cfg["sl_pts"])
@@ -7032,6 +7168,159 @@ def tab_screener(cfg):
                 st.write("\n".join(errs))
 
 
+DRB_SHOW = ["Forming candle (breakout happening now)", "Just now (last closed candle)", "Just before (1 candle ago)", "Earlier (2 .. N candles ago)"]
+
+
+def drb_state():
+    return st.session_state.setdefault("drb_run", {"state": "idle", "queue": [], "i": 0, "rows": [], "errs": [], "cc": None, "auto": 0.0,
+                                                    "next_at": None, "started": None, "finished": None})
+
+
+def cb_drb_start(syms, cc, auto):
+    R = drb_state()
+    R.update(state="running", queue=list(syms), i=0, rows=[], errs=[], cc=cc, auto=float(auto), next_at=None, started=time.time(), finished=None)
+
+
+def cb_drb_pause():
+    R = drb_state()
+    if R["state"] == "running":
+        R["state"] = "paused"
+
+
+def cb_drb_resume():
+    R = drb_state()
+    if R["state"] == "paused":
+        R["state"] = "running"
+
+
+def cb_drb_stop():
+    R = drb_state()
+    R.update(state="stopped", next_at=None, finished=time.time())
+
+
+def cb_drb_apply():
+    R = drb_state()
+    ss = st.session_state
+    rows = [r for r in R["rows"] if r.get("Ticker") == ss.get("drb_pick")]
+    if rows and R["cc"]:
+        apply_to_sidebar(rows[0]["Ticker"], R["cc"]["tf"], R["cc"]["period"])
+
+
+def drb_step(R):
+    """Scan ONE ticker (so Pause / Stop take effect between tickers); restarts after the interval when auto-rescan is on."""
+    cc0 = R["cc"]
+    if R["i"] >= len(R["queue"]):
+        R["finished"] = time.time()
+        if R["auto"] > 0:
+            R["state"], R["next_at"] = "waiting", time.time() + R["auto"] * 60
+        else:
+            R["state"] = "done"
+        return
+    sym = R["queue"][R["i"]]
+    R["i"] += 1
+    try:
+        cc = {**cc0, "sym": sym}
+        df, _, start, msg = load_for(cc, sym, cc0["tf"], cc0["period"])
+        if df is None:
+            R["errs"].append(f"{sym}: {msg}")
+            return
+        r = scan_row(cc, df, int(cc0["_win"]))
+        if r:
+            X = Ctx(df, cc0["tf"], cc0["swing_k"])
+            hi, lo = drb_levels(X, cc0["sp"][DRB_NAME])
+            b = float(cc0["sp"][DRB_NAME].get("buf", 0.0))
+            r = {"Ticker": r["Ticker"], "Signal": r["Signal"], "When": r["When"], "Bars Ago": r["Bars Ago"],
+                 "Range High (DRB)": None if not np.isfinite(hi[-1]) else round(float(hi[-1]) + b, 4),
+                 "Range Low (DRB)": None if not np.isfinite(lo[-1]) else round(float(lo[-1]) - b, 4),
+                 "Range Pts": None if not (np.isfinite(hi[-1]) and np.isfinite(lo[-1])) else round(float(hi[-1] - lo[-1]), 4), **{k: v for k, v in r.items() if k not in ("Ticker", "Signal", "When", "Bars Ago")}}
+            R["rows"].append(r)
+    except Exception as e:  # noqa
+        R["errs"].append(f"{sym}: {type(e).__name__} {str(e)[:60]}")
+
+
+def drb_panel():
+    R = drb_state()
+    ss = st.session_state
+    if R["state"] == "waiting" and R["next_at"] and time.time() >= R["next_at"]:
+        R.update(state="running", i=0, rows=[], errs=[], next_at=None)
+    if R["state"] == "running":
+        drb_step(R)
+    n = len(R["queue"])
+    label = {"idle": "⚪ idle - press Start", "running": "🟢 scanning", "paused": "⏸ paused", "stopped": "⏹ stopped", "done": "✅ finished",
+             "waiting": "⏳ waiting for the next automatic scan"}[R["state"]]
+    st.progress(min(R["i"] / n, 1.0) if n else 0.0, text=f"{label} · {R['i']}/{n} tickers" + (f" · next scan in {max(int(R['next_at'] - time.time()), 0)} s" if R["state"] == "waiting" and R["next_at"] else ""))
+    rows = R["rows"]
+    if not rows:
+        if R["state"] in ("done", "stopped", "waiting"):
+            st.info("No breakouts found in the scanned tickers.")
+        if R["errs"]:
+            with st.expander(f"{len(R['errs'])} tickers skipped"):
+                st.write("\n".join(R["errs"]))
+        return
+    df = pd.DataFrame(rows)
+    show = ss.get("drb_show", DRB_SHOW)
+    N = int((R["cc"] or {}).get("_win", 5))
+
+    def keep(r):
+        a = r["Bars Ago"]
+        if a is None or (isinstance(a, float) and np.isnan(a)):
+            return DRB_SHOW[0] in show
+        a = int(a)
+        return (DRB_SHOW[1] in show and a == 0) or (DRB_SHOW[2] in show and a == 1) or (DRB_SHOW[3] in show and 2 <= a <= N)
+    df = df[[keep(r) for _, r in df.iterrows()]].reset_index(drop=True)
+    st.markdown(f"**{len(df)} shortlisted** of {len(rows)} breakouts found · last update {fmt_ts(pd.Timestamp.now(tz=IST))}")
+    if len(df):
+        st.dataframe(df, hide_index=True, **STRETCH)
+        downloads(df, "drb_screener", "drb")
+        a1, a2 = st.columns([3, 1])
+        a1.selectbox("Apply a shortlisted ticker to the sidebar (with this timeframe / period)", list(df["Ticker"]), key="drb_pick")
+        a2.button("Apply to sidebar", on_click=cb_drb_apply, key="drb_apply")
+    else:
+        st.info("Breakouts exist but none match the 'Show' selection / window.")
+    if R["errs"]:
+        with st.expander(f"{len(R['errs'])} tickers skipped"):
+            st.write("\n".join(R["errs"]))
+
+
+def tab_drb(cfg):
+    st.subheader("📏 Daily Range Breakout (DRB) screener")
+    st.caption("Finds tickers whose price has broken above the high / below the low of the last N completed days. The same logic is available as the strategy "
+               f"**{DRB_NAME}** in the sidebar dropdown (backtest / live). Suggested stop and target use the sidebar SL / target settings. Requests are spaced ≥0.3 s.")
+    R = drb_state()
+    busy = R["state"] in ("running", "paused", "waiting")
+    c1, c2, c3, c4 = st.columns(4)
+    uni = c1.selectbox("Universe", ["Nifty 50 stocks", "Crypto majors", "Ticker list (dropdown / custom / ratios)"], key="drb_uni", disabled=busy)
+    tf = c2.selectbox("Timeframe", TF_LIST, index=TF_LIST.index(cfg["tf"]), key="drb_tf", disabled=busy)
+    per_opts = TF_PERIODS[tf]
+    per = c3.selectbox("History period", per_opts, index=per_opts.index(TF_DEFAULT_PERIOD[tf]) if TF_DEFAULT_PERIOD[tf] in per_opts else 0, key="drb_per", disabled=busy)
+    win = c4.number_input("Look back N candles for the breakout", min_value=1, value=5, step=1, key="drb_win", disabled=busy)
+    if uni == "Nifty 50 stocks":
+        syms = [f"{s}.NS" for s in NIFTY50_STOCKS]
+    elif uni == "Crypto majors":
+        syms = [f"{s}-USD" for s in CRYPTO_MAJORS]
+    else:
+        syms = ticker_multi("drb", default=["Indices · NIFTY 50"], custom_default="RELIANCE.NS, TCS.NS")
+    d1, d2, d3, d4 = st.columns(4)
+    days = d1.number_input("Range = last N completed days", min_value=1, value=1, step=1, key="drb_days", disabled=busy)
+    buf = d2.number_input("Buffer beyond the range (points)", min_value=0.0, value=0.0, step=0.5, key="drb_buf", disabled=busy)
+    conf = d3.selectbox("Breakout confirmed by", DRB_SCHEMA[2][2], key="drb_conf", disabled=busy)
+    once = d4.checkbox("Only the first breakout per side per day", value=True, key="drb_once", disabled=busy)
+    st.multiselect("Show breakouts that happened", DRB_SHOW, default=DRB_SHOW[:3], key="drb_show",
+                   help="Forming = the candle still in progress; just now = the last closed candle; just before = one candle earlier; earlier = 2 .. N candles ago.")
+    auto = st.number_input("Auto-rescan every (minutes, 0 = scan once)", min_value=0.0, value=0.0, step=1.0, key="drb_auto", disabled=busy)
+    st.caption(f"{len(syms)} symbols → about {len(syms) * REQUEST_DELAY:.0f} s minimum per scan")
+    b1, b2, b3, b4 = st.columns(4)
+    sp = copy.deepcopy(cfg["sp"])
+    sp[DRB_NAME] = {"days": int(days), "buf": float(buf), "confirm": conf, "once": bool(once)}
+    cc = {**cfg, "strategy": DRB_NAME, "sp": sp, "tf": tf, "period": per, "_win": int(win)}
+    b1.button("▶ Start scan", type="primary", key="drb_start", on_click=cb_drb_start, args=(syms, cc, auto), disabled=busy or not syms, **STRETCH)
+    b2.button("⏸ Pause", key="drb_pause", on_click=cb_drb_pause, disabled=R["state"] != "running", **STRETCH)
+    b3.button("⏯ Resume", key="drb_resume", on_click=cb_drb_resume, disabled=R["state"] != "paused", **STRETCH)
+    b4.button("⏹ Stop", key="drb_stop", on_click=cb_drb_stop, disabled=not busy, **STRETCH)
+    frag = st.fragment(run_every=1.0 if R["state"] in ("running", "waiting") else None)(drb_panel)
+    frag()
+
+
 def scan_row(cfg, df, win):
     X = Ctx(df, cfg["tf"], cfg["swing_k"])
     sig, info, gap, px = build_signals(X, cfg, 0)
@@ -9301,28 +9590,63 @@ R16_PROB = {1: 68.27, 2: 95.45, 3: 99.73}
 R16_VIX = "^INDIAVIX"
 
 
-def _prev_session_close(sym):
-    """Last COMPLETED daily close (the session before today, IST) -> (price, date_str, hist_vol_%, msg). Pairs are built from their legs."""
+R16_REF_MODES = ["Last completed session close (today's close once the market has closed)", "Latest live price (today's session in progress)"]
+
+
+def session_done(sym, now=None):
+    """True when TODAY's regular session of an Indian symbol has ended (after 15:30 IST + 10 min grace, weekday).
+    Other markets / crypto / FX: never 'done' (their last completed day is yesterday's)."""
+    now = now or pd.Timestamp.now(tz=IST)
+    return bool(is_indian(sym) and now.weekday() < 5 and (now.hour, now.minute) >= (15, 40))
+
+
+def _intraday_today(sym):
+    """Today's session built from 5-minute bars -> (open, high, low, close, last_bar_time) or None.  Yahoo's DAILY bar for the current day is often
+    missing, partial or a day late, while its intraday bars are current - so the day's close is taken from them."""
+    df, _ = _yf_history(sym, "5m", period="5d")
+    if df is None or len(df) == 0:
+        return None
+    idx = df.index.tz_convert(IST) if getattr(df.index, "tz", None) is not None else df.index
+    today = pd.Timestamp.now(tz=IST).date()
+    keep = np.array([t.date() == today for t in idx])
+    if not keep.any():
+        return None
+    d = df[keep]
+    return float(d["Open"].iloc[0]), float(d["High"].max()), float(d["Low"].min()), float(d["Close"].dropna().iloc[-1]), idx[keep][-1]
+
+
+def _prev_session_close(sym, live=False):
+    """Reference price -> (price, date_str, hist_vol_%, msg, as_of).
+    live=False: the last COMPLETED session - for Indian symbols that is TODAY once the market has closed (built from today's intraday bars, because the
+    daily bar from Yahoo arrives late), otherwise the previous session.  live=True: the latest traded price now.  Pairs are built from their legs."""
     if is_pair(sym):
         a, b = split_pair(sym)
-        pa, da, ha, ma = _prev_session_close(a)
-        pb, db, hb, mb = _prev_session_close(b)
+        pa, da, ha, ma, ta = _prev_session_close(a, live)
+        pb, db, hb, mb, tb = _prev_session_close(b, live)
         if pa is None or pb is None:
-            return None, None, None, ma or mb
+            return None, None, None, ma or mb, None
         op = "/" if "/" in sym else "-"
-        return (pa / pb if op == "/" else pa - pb), da, None, None
+        return (pa / pb if op == "/" else pa - pb), da, None, None, (ta if ta is not None else tb)
     df, msg = _yf_history(sym, "1d", period="3mo")
     if df is None:
-        return None, None, None, msg
+        return None, None, None, msg, None
     c = df["Close"].dropna()
     idx = c.index.tz_convert(IST) if getattr(c.index, "tz", None) is not None else c.index
     today = pd.Timestamp.now(tz=IST).date()
     keep = np.array([t.date() < today for t in idx])
-    c = c[keep]
-    if len(c) < 2:
-        return None, None, None, f"{sym}: not enough daily history"
-    hv = float(np.log(c / c.shift(1)).dropna().tail(30).std() * math.sqrt(252) * 100)
-    return float(c.iloc[-1]), str(idx[keep][-1].date()), hv, None
+    h = c[keep]
+    if len(h) < 2:
+        return None, None, None, f"{sym}: not enough daily history", None
+    hv = float(np.log(h / h.shift(1)).dropna().tail(30).std() * math.sqrt(252) * 100)
+    price, dstr, asof = float(h.iloc[-1]), str(idx[keep][-1].date()), idx[keep][-1]
+    if live or session_done(sym):
+        it = _intraday_today(sym)
+        if it is not None:
+            price, dstr, asof = it[3], str(today), it[4]
+        elif (~keep).any():                                       # no intraday: today's daily bar (may be partial / stale)
+            price, dstr, asof = float(c[~keep].iloc[-1]), str(today), idx[~keep][-1]
+            msg = "today's daily bar from Yahoo (intraday bars unavailable) - verify it"
+    return price, dstr, hv, msg, asof
 
 
 def r16_levels(spot, iv, mult, n=3):
@@ -9338,29 +9662,37 @@ def cb_r16_refresh():
 
 def tab_rule16(cfg):
     st.subheader("📐 Rule of 16 / σ levels")
-    st.caption("1σ = spot × (IV ÷ 100); expected range = spot ± 1σ / 2σ / 3σ. Spot and India VIX default to **yesterday's closing price** "
-               "(the last completed session) and stay editable. Indices use India VIX; stocks and other tickers use their own IV - the default is their "
+    st.caption("1σ = spot × (IV ÷ 100); expected range = spot ± 1σ / 2σ / 3σ. Spot and India VIX default to the **last completed session's close** "
+               "(today's close once the Indian market has closed - built from today's intraday bars - otherwise yesterday's) and stay editable; pick 'Latest live price' to use the current price. Indices use India VIX; stocks and other tickers use their own IV - the default is their "
                "30-day realised volatility (annualised), so overwrite it with the implied volatility from your option chain.")
     m = ticker_map()
     defaults = [k for k, v in m.items() if v in ("^NSEI", "^NSEBANK", "^BSESN") and k.startswith("Indices")]
     syms = ticker_multi("r16", default=defaults, custom_default="")
     syms = list(dict.fromkeys(syms))
     c1, c2 = st.columns([2, 3])
-    c1.button("🔄 Re-fetch yesterday's closes", on_click=cb_r16_refresh, key="r16_refresh")
+    c1.button("🔄 Re-fetch prices", on_click=cb_r16_refresh, key="r16_refresh")
     hz = c2.multiselect("Horizons", list(R16_HORIZONS), default=list(R16_HORIZONS)[:1] + list(R16_HORIZONS)[3:4], key="r16_hz")
     custom_days = w_num("Extra horizon: trading days (0 = off)", "r16_days", 0, box=c1, min_value=0)
+    ref_mode = c2.selectbox("Reference price", R16_REF_MODES, key="r16_refmode",
+                            help="Yahoo's daily bar for the current day often arrives hours late (or the next morning). After the Indian close the app therefore builds "
+                                 "today's close from today's 5-minute bars instead, and shows the time of the last bar used.")
+    live_ref = ref_mode == R16_REF_MODES[1]
+    ctx_key = (str(pd.Timestamp.now(tz=IST).date()), session_done("^NSEI"), live_ref)
+    if st.session_state.get("r16_ctx") != ctx_key:             # new day / market just closed / mode changed -> old prices are stale
+        cb_r16_refresh()
+        st.session_state["r16_ctx"] = ctx_key
     data = st.session_state.setdefault("r16_data", {})
     need = [x for x in ([R16_VIX] + syms) if x not in data]
     if need:
         with st.spinner("Fetching yesterday's closes (0.3 s throttled)…"):
             for x in need:
-                p, d, hv, ms = _prev_session_close(x)
-                data[x] = {"p": p, "d": d, "hv": hv, "msg": ms}
+                p, d, hv, ms, ao = _prev_session_close(x, live=live_ref)
+                data[x] = {"p": p, "d": d, "hv": hv, "msg": ms, "asof": ao}
     v = data.get(R16_VIX, {})
     sv = "r16_vix"
     if v.get("p") is not None:
         st.session_state.setdefault(sv, round(v["p"], 2))
-    vix = w_num(f"India VIX (yesterday's close {v.get('d') or '-'})", sv, round(v.get("p") or 16.0, 2), box=c1, min_value=0.0, format="%.2f")
+    vix = w_num(f"India VIX (close of {v.get('d') or '-'}" + (f", last bar {fmt_ts(v['asof'])}" if v.get("asof") is not None else "") + ")", sv, round(v.get("p") or 16.0, 2), box=c1, min_value=0.0, format="%.2f")
     if v.get("p") is None:
         st.warning(f"India VIX could not be fetched ({v.get('msg')}); enter it manually.")
     if not syms:
@@ -9377,7 +9709,7 @@ def tab_rule16(cfg):
         st.session_state.setdefault(f"r16_iv_{s}", float(ivdef))
         with st.container(border=True):
             a, b, c = st.columns([2, 1, 1])
-            a.markdown(f"**{sym}**  ·  close date: {d.get('d') or '-'}")
+            a.markdown(f"**{sym}**  ·  price of {d.get('d') or '-'}" + (f"  ·  as of {fmt_ts(d['asof'])}" if d.get("asof") is not None else ""))
             spot = w_num("Spot / ticker price", f"r16_spot_{s}", float(d.get("p") or 0.0), box=b, min_value=0.0, format="%.4f")
             lbl = "IV % (India VIX)" if idx else ("IV % (default: 30d realised vol)" if not is_pair(sym) else "IV %")
             iv = w_num(lbl, f"r16_iv_{s}", float(ivdef), box=c, min_value=0.0, format="%.2f")
@@ -13675,10 +14007,10 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17 = st.tabs(key="main_tabs", on_change="rerun", tabs=["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18 = st.tabs(key="main_tabs", on_change="rerun", tabs=["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
                                                             "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups",
-                                                            "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI"])
+                                                            "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI", "📏 DRB screener"])
     with t1:
         tabrun("Backtesting", tab_backtest, cfg)
     with t2:
@@ -13713,6 +14045,8 @@ def main():
         tabrun("OI & IV chain", tab_oichain, cfg)
     with t17:
         tabrun("Price vs OI", tab_poi, cfg)
+    with t18:
+        tabrun("DRB screener", tab_drb, cfg)
     alert_flush()
 
 
