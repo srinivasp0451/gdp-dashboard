@@ -4285,6 +4285,7 @@ def render_sidebar():
 
         st.subheader("Sound alerts")
         w_chk("✏️ Drawing tools on all charts (lines, zones, Fibonacci, text …)", "sb_draw_all", False)
+        w_chk("📈 Line chart instead of candlesticks (close price)", "sb_line", False)
         w_chk("🔔 Play a sound when a trigger / level is reached", "sb_sound", False)
         if st.session_state.get("sb_sound"):
             st.caption("Beeps + a pop-up for: live entry / SL / target / exit, Zero Hero entries & exits, new short-covering hits and the price levels you "
@@ -5946,30 +5947,33 @@ def live_patch_js(L, cfg):
                 for nm_, arr_ in (v.get("ov") or {}).items() if len(np.asarray(arr_, float)) == len(d)}
     js = ("(function(){var P=" + json.dumps(P) + ";var U=" + json.dumps(PLOTLY_JS_URL) + ";"
           "function norm(x){return String(x instanceof Date?x.toISOString():x).replace(' ','T').slice(0,19);}"
-          "function apply(Pl,gd){var tr=gd.data&&gd.data[0];if(!tr||tr.type!=='candlestick'||!tr.x||!tr.x.length)return;"
+          "function apply(Pl,gd){var tr=gd.data&&gd.data[0];var LN=!!tr&&tr.type!=='candlestick';if(!tr||(tr.type!=='candlestick'&&tr.meta!=='price-line')||!tr.x||!tr.x.length)return;"
           "if(window.__lvDown||Date.now()-(window.__lvDrag||0) < 2500)return;var n=tr.x.length-1;var lt=norm(tr.x[n]);"
           "function dec(a){if(a&&a.bdata){var b=atob(a.bdata),u=new Uint8Array(b.length);for(var i=0;i < b.length;i++)u[i]=b.charCodeAt(i);"
           "var T={f8:Float64Array,f4:Float32Array,i4:Int32Array,i2:Int16Array,i1:Int8Array,u1:Uint8Array,u2:Uint16Array,u4:Uint32Array}[a.dtype]||Float64Array;"
           "return Array.from(new T(u.buffer));}return a;}"
-          "['open','high','low','close'].forEach(function(k){tr[k]=dec(tr[k]);});"
+          "(LN?['y']:['open','high','low','close']).forEach(function(k){tr[k]=dec(tr[k]);});"
+          "function pushC(o,h,l,c){if(LN){tr.y.push(c);}else{tr.open.push(o);tr.high.push(h);tr.low.push(l);tr.close.push(c);}}"
+          "function setC(i,o,h,l,c){if(LN){tr.y[i]=c;}else{tr.open[i]=o;tr.high[i]=h;tr.low[i]=l;tr.close[i]=c;}}"
+          "function lowAt(q){return LN?tr.y[q]:tr.low[q];}function highAt(q){return LN?tr.y[q]:tr.high[q];}"
           "var ovt=[];gd.data.forEach(function(t,j){if(j > 0&&t.type!=='candlestick'&&t.mode==='lines'&&P.ov&&P.ov[t.name]!==undefined&&t.x&&t.x.length===tr.x.length){t.y=dec(t.y);ovt.push(t);}});"
           "(P.pb||[]).forEach(function(b,bi){var ix=-1;for(var q=tr.x.length-1;q >= Math.max(0,tr.x.length-14);q--){if(norm(tr.x[q])===b[0]){ix=q;break;}}"
-          "if(ix < 0){if(b[0] > norm(tr.x[tr.x.length-1])){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(b[0]);tr.open.push(b[1]);tr.high.push(b[2]);tr.low.push(b[3]);tr.close.push(b[4]);"
+          "if(ix < 0){if(b[0] > norm(tr.x[tr.x.length-1])){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(b[0]);pushC(b[1],b[2],b[3],b[4]);"
           "ovt.forEach(function(t){t.x=Array.prototype.slice.call(t.x);t.y=Array.prototype.slice.call(t.y);t.x.push(b[0]);var z=P.pov[t.name];t.y.push(z?z[bi]:null);});}return;}"
-          "tr.open[ix]=b[1];tr.high[ix]=b[2];tr.low[ix]=b[3];tr.close[ix]=b[4];"
+          "setC(ix,b[1],b[2],b[3],b[4]);"
           "ovt.forEach(function(t){var z=P.pov[t.name];if(z&&z[bi]!=null)t.y[ix]=z[bi];});});"
           "n=tr.x.length-1;lt=norm(tr.x[n]);"
           "var rel={};"
-          "if(P.t > lt){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(P.t);tr.open.push(P.o);tr.high.push(P.h);tr.low.push(P.l);tr.close.push(P.c);"
+          "if(P.t > lt){tr.x=Array.prototype.slice.call(tr.x);tr.x.push(P.t);pushC(P.o,P.h,P.l,P.c);"
           "ovt.forEach(function(t){t.x=Array.prototype.slice.call(t.x);t.y=Array.prototype.slice.call(t.y);t.x.push(P.t);t.y.push(P.ov[t.name]);});"
           "n=tr.x.length-1;"
           "if(P.follow){var nb=Math.min(P.nb,tr.x.length);var en=new Date(Date.parse(P.t+'Z')+6*P.tfs*1000).toISOString().slice(0,19);"
           "rel['xaxis.range']=[tr.x[tr.x.length-nb],en];"
-          "var lo=1e18,hi=-1e18;for(var q=tr.x.length-nb;q < tr.x.length;q++){lo=Math.min(lo,tr.low[q]);hi=Math.max(hi,tr.high[q]);}"
+          "var lo=1e18,hi=-1e18;for(var q=tr.x.length-nb;q < tr.x.length;q++){lo=Math.min(lo,lowAt(q));hi=Math.max(hi,highAt(q));}"
           "var rg=(hi-lo)||1;[P.entry,P.sl,P.tgt].forEach(function(v){if(v!=null&&v >= lo-rg&&v <= hi+rg){lo=Math.min(lo,v);hi=Math.max(hi,v);}});"
           "rel['yaxis.range']=[lo-(hi-lo)*0.08,hi+(hi-lo)*0.08];}}"
           "else if(P.t!==lt){return;}"
-          "tr.open[n]=P.o;tr.high[n]=Math.max(P.h,P.o,P.c);tr.low[n]=Math.min(P.l,P.o,P.c);tr.close[n]=P.c;"
+          "setC(n,P.o,Math.max(P.h,P.o,P.c),Math.min(P.l,P.o,P.c),P.c);"
           "ovt.forEach(function(t){if(P.ov[t.name]!=null)t.y[n]=P.ov[t.name];});"
           "var yr=gd._fullLayout&&gd._fullLayout.yaxis&&gd._fullLayout.yaxis.range;"
           "if(!rel['yaxis.range']&&yr&&gd._fullLayout.yaxis.autorange===false){var lo2=Math.min(P.l,P.c,P.o),hi2=Math.max(P.h,P.c,P.o),pd=(yr[1]-yr[0])*0.06;"
@@ -7925,6 +7929,24 @@ def doc_btn(fg, key, title=None, info=None, table=None):
                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", key=f"{key}_docx")
 
 
+def line_on():
+    return bool(st.session_state.get("sb_line"))
+
+
+def to_line(fg):
+    """Copy of the figure with every candlestick trace drawn as a close-price line (the original figure is left untouched)."""
+    if not any(t.type == "candlestick" for t in fg.data):
+        return fg
+    out = go.Figure(layout=fg.layout)
+    for t in fg.data:
+        if t.type == "candlestick":
+            out.add_trace(go.Scatter(x=t.x, y=t.close, mode="lines", name=t.name or "Price", showlegend=t.showlegend, legendgroup=t.legendgroup, xaxis=t.xaxis,
+                                     yaxis=t.yaxis, line=dict(color="#d1d4dc", width=2), meta="price-line", hovertemplate="%{x}<br>Close %{y:,.2f}<extra></extra>"))
+        else:
+            out.add_trace(t)
+    return out
+
+
 def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True, on_select=None, drag_lines=False):
     """st.plotly_chart with the manual drawing tools. When the sidebar switch '✏️ Drawing tools on all charts' is on, the chart gets the
     toolbar tools (line / path / shape / circle / eraser) and - for candle charts (ns, sym, df given) - the same drawing board as Chart
@@ -7933,7 +7955,7 @@ def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=
     if drag_lines:                                  # live chart: SL / target lines can be dragged with the mouse
         sel_kw["config"] = {"displaylogo": False, "edits": {"shapePosition": True}}
     if not draw_all_on():
-        ev = st.plotly_chart(fg, key=key, **sel_kw, **STRETCH)
+        ev = st.plotly_chart(to_line(fg) if line_on() else fg, key=key, **sel_kw, **STRETCH)
         if export:
             doc_btn(fg, key, info=info, table=table)
         return ev
@@ -7955,7 +7977,7 @@ def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=
     if drag_lines:
         cfg_["edits"] = {"shapePosition": True}
     sel_kw.pop("config", None)
-    ev = st.plotly_chart(fg, key=key, config=cfg_, **sel_kw, **STRETCH)
+    ev = st.plotly_chart(to_line(fg) if line_on() else fg, key=key, config=cfg_, **sel_kw, **STRETCH)
     if export:
         doc_btn(fg, key, info=info, table=table)
     return ev
@@ -8819,7 +8841,7 @@ def tab_analysis(cfg):
                            show_bars=int(show_bars), height=int(height), patterns=pats, draw=ca_draw_state(sym) if draw_on else None)
             if draw_on:
                 fg.update_layout(newshape=dict(line=dict(color="#ffd400", width=2)), dragmode="pan")
-            st.plotly_chart(fg, key=f"ca_chart_{slug(sym)}", config=CA_DRAW_CFG if (draw_on or draw_all_on()) else None, **STRETCH)
+            st.plotly_chart(to_line(fg) if line_on() else fg, key=f"ca_chart_{slug(sym)}", config=CA_DRAW_CFG if (draw_on or draw_all_on()) else None, **STRETCH)
             doc_btn(fg, f"ca_chart_{slug(sym)}", info={"Ticker": sym, "Timeframe": tf_, "Period": per_, "Bias": an["bias"], "Last close": fp(last), "ATR(14)": fp(an["atr"])})
             if pat_on:
                 st.markdown("#### 📐 Chart patterns")
