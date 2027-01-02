@@ -12287,14 +12287,58 @@ def rs_detect(df, tf, sel, P, win, forming):
     return out
 
 
+def rs_plan(df, tf, p, k=3):
+    """Entry / stop / targets (in RATIO units) from a pattern hit. Long the ratio when bullish, short when bearish; neutral = no plan."""
+    side = {"bull": 1, "bear": -1}.get(p.get("bias"), 0)
+    if not side:
+        return None
+    X = Ctx(df, tf, k)
+    a = float(X.atr(14)[-1]) if np.isfinite(X.atr(14)[-1]) else 0.0
+    px = float(X.c[-1])
+    if a <= 0:
+        return None
+    lvl, ago = p.get("level"), p.get("ago")
+    st_ = p.get("status") or ""
+    n = X.n
+    i0 = max(0, n - 1 - (int(ago) if ago is not None else 4) - 1)
+    if lvl is not None and st_ == "awaiting retest":
+        entry, how = float(lvl), "Limit at the retest of the broken level"
+    elif lvl is not None and st_ == "retesting now":
+        entry, how = float(lvl), "Retest in progress - enter at the level, with a hold"
+    else:
+        entry, how = px, "At market (current close)" + (" - retest held" if "holding" in st_ else "")
+    if lvl is not None:
+        base = float(lvl)
+    else:
+        i1 = max(i0, n - 20)
+        base = float(np.min(X.l[i1:])) if side == 1 else float(np.max(X.h[i1:]))
+    sl = base - side * 0.25 * a
+    if abs(entry - sl) < 0.5 * a:
+        sl = entry - side * 0.5 * a
+    if abs(entry - sl) > 3 * a:
+        sl, how = entry - side * 3 * a, how + " (stop capped at 3 ATR)"
+    R_ = abs(entry - sl)
+    t1 = entry + side * 1.5 * R_
+    ln = p.get("lines") or []
+    mm = None
+    if len(ln) >= 2:
+        h = abs(ln[0]["y"][0] - ln[1]["y"][0])
+        if h > 0.5 * a:
+            mm = (float(lvl) if lvl is not None else entry) + side * h
+    t2 = mm if (mm is not None and side * (mm - entry) > 1.5 * R_) else entry + side * 3 * R_
+    return {"Side (ratio)": "LONG ratio" if side == 1 else "SHORT ratio", "Entry": round(entry, 4), "Entry type": how, "Stop loss": round(sl, 4),
+            "Target 1 (1.5R)": round(t1, 4), "Target 2 (" + ("measured move" if mm is not None and t2 == mm else "3R") + ")": round(t2, 4),
+            "Risk": round(R_, 4), "_t2name": "measured move" if mm is not None and t2 == mm else "3R", "_t2": round(t2, 4), "_side": side}
+
+
 def rs_state():
     return st.session_state.setdefault("rs_run", {"state": "idle", "queue": [], "i": 0, "rows": [], "errs": [], "cc": None, "auto": 0.0, "next_at": None,
-                                                   "den_df": None, "data": {}, "finished": None})
+                                                   "den_df": None, "data": {}, "legs": {}, "finished": None})
 
 
 def cb_rs_start(syms, cc, auto):
     R = rs_state()
-    R.update(state="running", queue=list(syms), i=0, rows=[], errs=[], cc=cc, auto=float(auto), next_at=None, den_df=None, data={}, finished=None)
+    R.update(state="running", queue=list(syms), i=0, rows=[], errs=[], cc=cc, auto=float(auto), next_at=None, den_df=None, data={}, legs={}, finished=None)
 
 
 def cb_rs_pause():
@@ -12350,7 +12394,7 @@ def rs_step(R):
         if dn is None:
             R["errs"].append(f"{num}: {msg}")
             return
-        rat = make_ratio(dn, R["den_df"], cc["tf"])[0]
+        rat, d1k, d2k = make_ratio(dn, R["den_df"], cc["tf"])
         if rat is None or len(rat) < 40:
             R["errs"].append(f"{num}: fewer than 40 overlapping candles with the denominator")
             return
@@ -12360,8 +12404,16 @@ def rs_step(R):
             rows = ps_rows(lab, rat, cc["tf"], pats)
             for r in rows:
                 r["Numerator"] = num
+                try:
+                    pl = rs_plan(rat, cc["tf"], r["_p"], int(cc["P"]["k"]))
+                except Exception:  # noqa
+                    pl = None
+                r["_plan"] = pl
+                if pl:
+                    r.update({k_: v_ for k_, v_ in pl.items() if not k_.startswith("_")})
             R["rows"] += rows
             R["data"][lab] = rat
+            R.setdefault("legs", {})[lab] = (d1k, d2k)
     except Exception as e:  # noqa
         R["errs"].append(f"{num}: {type(e).__name__} {str(e)[:70]}")
 
@@ -12370,7 +12422,7 @@ def rs_panel():
     R = rs_state()
     prev = R["state"]
     if R["state"] == "waiting" and R["next_at"] and time.time() >= R["next_at"]:
-        R.update(state="running", i=0, rows=[], errs=[], next_at=None, den_df=None, data={})
+        R.update(state="running", i=0, rows=[], errs=[], next_at=None, den_df=None, data={}, legs={})
         st.rerun()
     if R["state"] == "running":
         rs_step(R)
@@ -12406,8 +12458,9 @@ def rs_results():
         st.markdown(f"**{len(view)} shortlisted** ({len({r['Ticker'] for r in view})} ratios) of {len(rows)} hits · {R['cc']['tf']} / {R['cc']['period']} · "
                     f"window {R['cc']['win']} candles · {fmt_ts(pd.Timestamp.now(tz=IST))}")
         if view:
-            tbl = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ not in ("_p", "Probability of profit %")} for r in view])
-            first = ["Ticker", "Pattern", "Bias", "Status", "Bars ago", "Event date (IST)", "Key level", "Close", "Close vs level %"]
+            tbl = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ not in ("_p", "_plan", "Probability of profit %")} for r in view])
+            first = ["Ticker", "Pattern", "Bias", "Status", "Bars ago", "Event date (IST)", "Key level", "Close", "Close vs level %",
+                     "Side (ratio)", "Entry", "Stop loss", "Target 1 (1.5R)"]
             tbl = tbl[first + [c_ for c_ in tbl.columns if c_ not in first]]
             st.dataframe(tbl, hide_index=True, **STRETCH)
             downloads(tbl, "ratio_pattern_screener", "rs_dl")
@@ -12424,6 +12477,8 @@ def rs_results():
                 st.caption("The sidebar can hold a ratio of two plain tickers; this one nests a ratio / difference, so it cannot be applied - it can still be plotted below.")
             g1, g2 = st.columns([3, 1])
             mode = g2.radio("Charts", ["Choose", "One per ratio", "All matches"], key="rs_mode")
+            indiv = g2.checkbox("Also show numerator & denominator charts", value=False, key="rs_indiv",
+                                help="Draws the numerator and denominator candlesticks (same candles as the ratio) under each ratio chart. Uses data already fetched - no extra requests.")
             if mode == "Choose":
                 ch = g1.multiselect("Rows to plot (ratio candlesticks with the pattern drawn)", labels, default=labels[:1], key="rs_choose")
                 idxs = [labels.index(c_) for c_ in ch if c_ in labels]
@@ -12444,9 +12499,27 @@ def rs_results():
                 df = R["data"][r["Ticker"]]
                 st.markdown(f"##### {PAT_ICON.get(r['_p']['bias'], '🟣')} {r['Ticker']} - {r['Pattern']} · {r['Status']}")
                 st.caption(r["Details"])
+                pl = r.get("_plan")
+                if pl:
+                    st.markdown(f"**Trade plan (ratio units)** - {pl['Side (ratio)']} · {pl['Entry type']} · entry **{pl['Entry']}** · stop **{pl['Stop loss']}** · "
+                                f"target 1 **{pl['Target 1 (1.5R)']}** · target 2 ({pl['_t2name']}) **{pl['_t2']}** · risk {pl['Risk']}. "
+                                "LONG ratio = buy the numerator / sell the denominator; SHORT = the reverse.")
                 fg = ca_figure(df, Ctx(df, cc["tf"], int(cc["P"]["k"])), 0, {}, f"{r['Ticker']} ({cc['tf']}) - {r['Pattern']}", r["Ticker"], cc["tf"],
                                show_bars=max(120, int(cc["P"]["lookback"])), height=520, patterns=[r["_p"]])
+                if pl:
+                    for yv, nm_, col_ in ((pl["Entry"], "Entry", "#4da3ff"), (pl["Stop loss"], "Stop", "#ff5252"), (pl["Target 1 (1.5R)"], "T1", "#00e676"),
+                                          (pl["_t2"], "T2", "#00c853")):
+                        fg.add_hline(y=yv, line_dash="dash", line_color=col_, line_width=1.2, annotation_text=f"{nm_} {yv}", annotation_position="right",
+                                     row=1, col=1)
                 plot(fg, f"rs_ch_{n_}_{slug(r['Ticker'])}", ns="rs_", sym=r["Ticker"], df=df, tf=cc["tf"], k=int(cc["P"]["k"]))
+                if indiv and r["Ticker"] in (R.get("legs") or {}):
+                    dn_, dd_ = R["legs"][r["Ticker"]]
+                    g_a, g_b = st.columns(2)
+                    for box_, dfx, nm_, tg_ in ((g_a, dn_, r["Numerator"], "n"), (g_b, dd_, cc["den"], "d")):
+                        with box_:
+                            fgx = ca_figure(dfx, Ctx(dfx, cc["tf"], int(cc["P"]["k"])), 0, {}, f"{'Numerator' if tg_ == 'n' else 'Denominator'}: {nm_}", nm_, cc["tf"],
+                                            show_bars=max(120, int(cc["P"]["lookback"])), height=380)
+                            plot(fgx, f"rs_{tg_}_{n_}_{slug(r['Ticker'])}", ns=f"rs_{tg_}_", sym=nm_, df=dfx, tf=cc["tf"], k=int(cc["P"]["k"]))
     if R["errs"]:
         with st.expander(f"{len(R['errs'])} tickers skipped"):
             st.write("\n".join(R["errs"][:80]))
