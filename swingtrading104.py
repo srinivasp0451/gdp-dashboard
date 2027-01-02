@@ -12219,6 +12219,288 @@ def ps_scan_all(cfg, syms, tf, per, sel, P):
     return rows, data, errs, notes
 
 
+# ----------------------------------------------------------------------------
+# Ratio-chart pattern / breakout screener tab
+# ----------------------------------------------------------------------------
+RS_SR = "Support / resistance breakout / breakdown & retest"
+RS_ALL = PS_ALL + [RS_SR]
+RS_DEFAULT_SEL = [s_ for s_ in RS_ALL if s_ not in ("Equilibrium (50% of range)", "Inside bar", "Equal highs", "Equal lows", "Under consolidation",
+                                                    "Volume spike (n× average volume)", "Volume breakout", "Rounding bottom / top", "V-shape recovery / inverted V")]
+
+
+def _ps_sr_br(c):
+    """Swing high / low (horizontal support & resistance) broken within the window, with retest state."""
+    out = []
+    for piv, side in ((c.hs, 1), (c.ls, -1)):
+        for i, v in reversed(piv[-8:]):
+            res = _rt_scan(c, lambda j, v=v: v, side, i, c.recent)
+            if res:
+                bk, rt, st_ = res
+                nm = "Support / resistance breakout & retest" if side == 1 else "Support / resistance breakdown & retest"
+                txt = (f"{'Resistance' if side == 1 else 'Support'} at {fp(v)} (swing {'high' if side == 1 else 'low'}, {c.last - i} candles old) "
+                       f"{'broken upward' if side == 1 else 'broken downward'} {c.last - bk} candles ago - {st_}.")
+                out.append(_ps_pat(nm, "bull" if side == 1 else "bear", txt, st_, v, c.last - bk, [_ln(i, v, c.last, v)],
+                                   [(bk, c.X.c[bk], "break")] + ([(rt, c.X.l[rt] if side == 1 else c.X.h[rt], "retest")] if rt is not None else [])))
+                break
+    return out
+
+
+def rs_label(num, den):
+    return f"{num}/{den}" if not (is_pair(num) or is_pair(den)) else f"({num}) ÷ ({den})"
+
+
+def rs_detect(df, tf, sel, P, win, forming):
+    """Patterns / breakouts formed within the last `win` candles of a (ratio) series -> list of pattern dicts."""
+    X = Ctx(df, tf, int(P["k"]))
+    P = dict(P, recent=int(win))
+    sel_ps = [s_ for s_ in sel if s_ != RS_SR]
+    pats = ps_scan(X, sel_ps, P) if sel_ps else []
+    if RS_SR in sel and X.n >= 30:
+        c = _PC(X, int(P["k"]), int(P["lookback"]), float(P["tol"]), True)
+        c.recent, c.P, c.notes, c.sel = int(win), P, [], set(sel)
+        for p in _ps_sr_br(c):
+            p["ui"] = RS_SR
+            pats.append(p)
+    out = []
+    for p in pats:
+        if p.get("ago") is None and p.get("status") == "Triggered" and p.get("ui") in PS_EXISTING:
+            # classical pattern that is already broken: find how many candles ago it became triggered (re-run on shorter history)
+            age = None
+            for j in range(1, int(win) + 2):
+                if len(df) - j < 40:
+                    break
+                Xj = Ctx(df.iloc[:-j], tf, int(P["k"]))
+                still = [q for q in ps_scan(Xj, [p["ui"]], P) if q.get("status") == "Triggered" and q.get("ui") == p["ui"]]
+                if not still:
+                    age = j - 1
+                    break
+            if age is None:
+                continue
+            p["ago"] = age
+        a = p.get("ago")
+        if a is not None:
+            if a > win:
+                continue
+        elif p.get("status") == "Forming" and not forming:
+            continue
+        out.append(p)
+    return out
+
+
+def rs_state():
+    return st.session_state.setdefault("rs_run", {"state": "idle", "queue": [], "i": 0, "rows": [], "errs": [], "cc": None, "auto": 0.0, "next_at": None,
+                                                   "den_df": None, "data": {}, "finished": None})
+
+
+def cb_rs_start(syms, cc, auto):
+    R = rs_state()
+    R.update(state="running", queue=list(syms), i=0, rows=[], errs=[], cc=cc, auto=float(auto), next_at=None, den_df=None, data={}, finished=None)
+
+
+def cb_rs_pause():
+    R = rs_state()
+    if R["state"] == "running":
+        R["state"] = "paused"
+
+
+def cb_rs_resume():
+    R = rs_state()
+    if R["state"] == "paused":
+        R["state"] = "running"
+
+
+def cb_rs_stop():
+    R = rs_state()
+    R.update(state="stopped", next_at=None, finished=time.time())
+
+
+def cb_rs_apply():
+    R = rs_state()
+    pick = st.session_state.get("rs_pick")
+    sym = (R.get("data_sym") or {}).get(pick)
+    if sym and R["cc"]:
+        apply_to_sidebar(sym, R["cc"]["tf"], R["cc"]["period"])
+
+
+def rs_step(R):
+    cc = R["cc"]
+    if R["i"] >= len(R["queue"]):
+        R["finished"] = time.time()
+        if R["auto"] > 0:
+            R["state"], R["next_at"] = "waiting", time.time() + R["auto"] * 60
+        else:
+            R["state"] = "done"
+        return
+    num = R["queue"][R["i"]]
+    R["i"] += 1
+    den = cc["den"]
+    try:
+        if num == den:
+            return
+        if R["den_df"] is None:
+            dd, _, _, msg = load_for(cc["cfg"], den, cc["tf"], cc["period"])
+            if dd is None:
+                R["errs"].append(f"denominator {den}: {msg}")
+                R["den_df"] = False
+                return
+            R["den_df"] = dd
+        if R["den_df"] is False:
+            return
+        dn, _, _, msg = load_for(cc["cfg"], num, cc["tf"], cc["period"])
+        if dn is None:
+            R["errs"].append(f"{num}: {msg}")
+            return
+        rat = make_ratio(dn, R["den_df"], cc["tf"])[0]
+        if rat is None or len(rat) < 40:
+            R["errs"].append(f"{num}: fewer than 40 overlapping candles with the denominator")
+            return
+        lab = rs_label(num, den)
+        pats = rs_detect(rat, cc["tf"], cc["sel"], cc["P"], cc["win"], cc["forming"])
+        if pats:
+            rows = ps_rows(lab, rat, cc["tf"], pats)
+            for r in rows:
+                r["Numerator"] = num
+            R["rows"] += rows
+            R["data"][lab] = rat
+    except Exception as e:  # noqa
+        R["errs"].append(f"{num}: {type(e).__name__} {str(e)[:70]}")
+
+
+def rs_panel():
+    R = rs_state()
+    prev = R["state"]
+    if R["state"] == "waiting" and R["next_at"] and time.time() >= R["next_at"]:
+        R.update(state="running", i=0, rows=[], errs=[], next_at=None, den_df=None, data={})
+        st.rerun()
+    if R["state"] == "running":
+        rs_step(R)
+    n = len(R["queue"])
+    label = {"idle": "⚪ idle - press Start", "running": "🟢 scanning", "paused": "⏸ paused", "stopped": "⏹ stopped", "done": "✅ finished",
+             "waiting": "⏳ waiting for the next automatic scan"}[R["state"]]
+    st.progress(min(R["i"] / n, 1.0) if n else 0.0, text=f"{label} · {R['i']}/{n} tickers · {len(R['rows'])} hits so far"
+                + (f" · next scan in {max(int(R['next_at'] - time.time()), 0)} s" if R["state"] == "waiting" and R["next_at"] else ""))
+    if prev == "running" and R["state"] != "running":
+        st.rerun()
+
+
+def rs_results():
+    R = rs_state()
+    ss = st.session_state
+    if R["state"] == "running" or not R["cc"]:
+        if R["state"] == "running":
+            st.caption("Results table and charts appear when the scan is finished, paused or stopped.")
+        return
+    rows = R["rows"]
+    if not rows:
+        if R["state"] in ("done", "stopped", "waiting", "paused"):
+            st.info("No ratio patterns / breakouts found in the scanned tickers within the candle window.")
+    else:
+        stat_all = sorted({r["Status"] for r in rows if r["Status"]})
+        f1, f2, f3 = st.columns(3)
+        bias_f = f1.multiselect("Ratio direction", ["Bullish", "Bearish", "Neutral"], default=["Bullish", "Bearish", "Neutral"], key="rs_bias",
+                                help="Bullish = the ratio is rising, i.e. the numerator is outperforming the denominator.")
+        stat_f = f2.multiselect("Status", stat_all, default=stat_all, key="rs_statf",
+                                help="awaiting retest = just broke out / down; retesting now; retest done - holding = retested and held.")
+        pat_f = f3.multiselect("Pattern", sorted({r["Pattern"] for r in rows}), default=[], key="rs_patf", help="Empty = all.")
+        view = [r for r in rows if r["Bias"] in bias_f and (not stat_f or r["Status"] in stat_f or not r["Status"]) and (not pat_f or r["Pattern"] in pat_f)]
+        st.markdown(f"**{len(view)} shortlisted** ({len({r['Ticker'] for r in view})} ratios) of {len(rows)} hits · {R['cc']['tf']} / {R['cc']['period']} · "
+                    f"window {R['cc']['win']} candles · {fmt_ts(pd.Timestamp.now(tz=IST))}")
+        if view:
+            tbl = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ not in ("_p", "Probability of profit %")} for r in view])
+            first = ["Ticker", "Pattern", "Bias", "Status", "Bars ago", "Event date (IST)", "Key level", "Close", "Close vs level %"]
+            tbl = tbl[first + [c_ for c_ in tbl.columns if c_ not in first]]
+            st.dataframe(tbl, hide_index=True, **STRETCH)
+            downloads(tbl, "ratio_pattern_screener", "rs_dl")
+            labels = [f"{r['Ticker']} · {r['Pattern']}" + (f" · {r['Status']}" if r["Status"] else "") for r in view]
+            labels = [f"{l_} ({i_})" if labels.count(l_) > 1 else l_ for i_, l_ in enumerate(labels)]
+            tick = list(dict.fromkeys(r["Ticker"] for r in view))
+            a1, a2 = st.columns([3, 1])
+            a1.selectbox("Apply a shortlisted ticker to the sidebar (with this timeframe / period)", tick, key="rs_pick")
+            num_of = {r["Ticker"]: r["Numerator"] for r in view}
+            R["data_sym"] = {t_: rs_label(num_of[t_], R["cc"]["den"]) for t_ in tick if not (is_pair(num_of[t_]) or is_pair(R["cc"]["den"]))}
+            pick = ss.get("rs_pick")
+            a2.button("Apply to sidebar", on_click=cb_rs_apply, key="rs_apply", disabled=pick not in R["data_sym"], **STRETCH)
+            if pick not in R["data_sym"]:
+                st.caption("The sidebar can hold a ratio of two plain tickers; this one nests a ratio / difference, so it cannot be applied - it can still be plotted below.")
+            g1, g2 = st.columns([3, 1])
+            mode = g2.radio("Charts", ["Choose", "One per ratio", "All matches"], key="rs_mode")
+            if mode == "Choose":
+                ch = g1.multiselect("Rows to plot (ratio candlesticks with the pattern drawn)", labels, default=labels[:1], key="rs_choose")
+                idxs = [labels.index(c_) for c_ in ch if c_ in labels]
+            elif mode == "One per ratio":
+                seen, idxs = set(), []
+                for i_, r in enumerate(view):
+                    if r["Ticker"] not in seen:
+                        seen.add(r["Ticker"])
+                        idxs.append(i_)
+            else:
+                idxs = list(range(len(view)))
+            if len(idxs) > 30:
+                st.warning(f"{len(idxs)} charts requested - drawing the first 30.")
+                idxs = idxs[:30]
+            cc = R["cc"]
+            for n_ in idxs:
+                r = view[n_]
+                df = R["data"][r["Ticker"]]
+                st.markdown(f"##### {PAT_ICON.get(r['_p']['bias'], '🟣')} {r['Ticker']} - {r['Pattern']} · {r['Status']}")
+                st.caption(r["Details"])
+                fg = ca_figure(df, Ctx(df, cc["tf"], int(cc["P"]["k"])), 0, {}, f"{r['Ticker']} ({cc['tf']}) - {r['Pattern']}", r["Ticker"], cc["tf"],
+                               show_bars=max(120, int(cc["P"]["lookback"])), height=520, patterns=[r["_p"]])
+                plot(fg, f"rs_ch_{n_}_{slug(r['Ticker'])}", ns="rs_", sym=r["Ticker"], df=df, tf=cc["tf"], k=int(cc["P"]["k"]))
+    if R["errs"]:
+        with st.expander(f"{len(R['errs'])} tickers skipped"):
+            st.write("\n".join(R["errs"][:80]))
+
+
+def tab_ratio_scan(cfg):
+    st.subheader("➗ Ratio-chart pattern & breakout screener")
+    st.caption("Builds **numerator ÷ denominator** ratio candles for every numerator ticker and shows those whose ratio chart just broke out / broke down of support, "
+               "resistance, a trendline, channel, triangle, box, cup & handle or another pattern - including breakouts that have **retested and are holding**. "
+               "Bullish = the ratio is rising (the numerator is outperforming the denominator). Requests are spaced ≥0.3 s.")
+    R = rs_state()
+    busy = R["state"] in ("running", "paused", "waiting")
+    st.markdown("**Ticker 2 - denominator**")
+    den, _ = ticker_single("rs_den", "Indices · NIFTY 50")
+    st.markdown("**Ticker 1 - numerators**")
+    c1, c2, c3, c4 = st.columns(4)
+    uni = c1.selectbox("Universe", ["Nifty 50 stocks", "Crypto majors", "Ticker list (dropdown / custom / ratios)"] + list(SCV_INDEX_FILES), key="rs_uni", disabled=busy)
+    tf = c2.selectbox("Timeframe", TF_LIST, index=TF_LIST.index("1d") if "1d" in TF_LIST else 0, key="rs_tf", disabled=busy)
+    per_opts = TF_PERIODS[tf]
+    dflt = "2y" if "2y" in per_opts else TF_DEFAULT_PERIOD[tf]
+    per = c3.selectbox("History period", per_opts, index=per_opts.index(dflt) if dflt in per_opts else 0, key=f"rs_per_{tf}", disabled=busy)
+    win = c4.number_input("Candle window (pattern / breakout formed within the last N candles)", min_value=1, value=3, step=1, key="rs_win", disabled=busy)
+    if uni == "Nifty 50 stocks":
+        syms = [f"{s}.NS" for s in NIFTY50_STOCKS]
+    elif uni == "Crypto majors":
+        syms = [f"{s}-USD" for s in CRYPTO_MAJORS]
+    elif uni.startswith("Ticker list"):
+        syms = ticker_multi("rs_num", default=["Indices · NIFTY 50"], custom_default="RELIANCE.NS, TCS.NS")
+    else:
+        syms, un = scv_universe(uni, [], False)
+        for nt in un:
+            st.caption(f"ℹ️ {nt}")
+    syms = [s_ for s_ in syms if s_ != den]
+    sel = st.multiselect("Patterns / breakouts to look for", RS_ALL, default=RS_DEFAULT_SEL, key="rs_sel", disabled=busy)
+    with st.expander("Detection settings"):
+        d1, d2, d3, d4 = st.columns(4)
+        k = d1.number_input("Swing strength (bars each side)", min_value=1, value=PS_DEFAULT["k"], key="rs_k", disabled=busy)
+        lb = d2.number_input("Pattern look-back (candles)", min_value=30, value=PS_DEFAULT["lookback"], step=10, key="rs_lb", disabled=busy)
+        tol = d3.number_input("Line-fit tolerance (× ATR)", min_value=0.05, value=PS_DEFAULT["tol"], step=0.05, key="rs_tol", disabled=busy)
+        forming = d4.checkbox("Also list patterns still forming (not yet broken)", value=False, key="rs_forming", disabled=busy)
+    auto = st.number_input("Auto-rescan every (minutes, 0 = scan once)", min_value=0.0, value=0.0, step=1.0, key="rs_auto", disabled=busy)
+    st.caption(f"Ratio: `{rs_label('<numerator>', den)}` · {len(syms)} numerators → about {len(syms) * REQUEST_DELAY:.0f} s minimum per scan")
+    P = dict(PS_DEFAULT, k=int(k), lookback=int(lb), tol=float(tol), recent=int(win))
+    cc = {"cfg": cfg, "den": den, "tf": tf, "period": per, "win": int(win), "sel": list(sel), "P": P, "forming": bool(forming)}
+    b1, b2, b3, b4 = st.columns(4)
+    b1.button("▶ Start scan", type="primary", key="rs_start", on_click=cb_rs_start, args=(syms, cc, auto), disabled=busy or not syms or not sel, **STRETCH)
+    b2.button("⏸ Pause", key="rs_pause", on_click=cb_rs_pause, disabled=R["state"] != "running", **STRETCH)
+    b3.button("⏯ Resume", key="rs_resume", on_click=cb_rs_resume, disabled=R["state"] != "paused", **STRETCH)
+    b4.button("⏹ Stop", key="rs_stop", on_click=cb_rs_stop, disabled=not busy, **STRETCH)
+    frag = st.fragment(run_every=1.0 if R["state"] in ("running", "waiting") else None)(rs_panel)
+    frag()
+    rs_results()
+
+
 def tab_patterns(cfg):
     st.subheader("📐 Chart-pattern screener")
     st.caption("Scans many tickers for classical, price-action and SMC patterns on the **current** market state and plots the matches. "
@@ -14152,10 +14434,10 @@ def main():
     msg = st.session_state.pop("_applied_msg", None)
     if msg:
         st.success(msg)
-    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18 = st.tabs(key="main_tabs", on_change="rerun", tabs=["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
+    t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18, t19 = st.tabs(key="main_tabs", on_change="rerun", tabs=["🧪 Backtesting", "📡 Live trading", "📜 Trade history", "🎯 Optimization",
                                                             "🔎 Screener", "📊 Chart analysis", "🎭 Straddle analysis", "📐 Rule of 16",
                                                             "🎲 Option probability", "🔁 Short covering", "💥 Zero Hero", "💱 Currency returns", "📐 Chart patterns", "🧬 Similar setups",
-                                                            "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI", "📏 DRB screener"])
+                                                            "🦶 Footprint", "📊 OI & IV chain", "📈 Price vs OI", "📏 DRB screener", "➗ Ratio screener"])
     with t1:
         tabrun("Backtesting", tab_backtest, cfg)
     with t2:
@@ -14192,6 +14474,8 @@ def main():
         tabrun("Price vs OI", tab_poi, cfg)
     with t18:
         tabrun("DRB screener", tab_drb, cfg)
+    with t19:
+        tabrun("Ratio screener", tab_ratio_scan, cfg)
     alert_flush()
 
 
