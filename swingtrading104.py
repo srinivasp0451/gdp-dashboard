@@ -8070,14 +8070,14 @@ def to_line(fg):
     return out
 
 
-def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True, on_select=None, drag_lines=False):
+def plot(fg, key, ns=None, sym=None, df=None, tf=None, k=None, info=None, table=None, export=True, on_select=None, drag_lines=False, force_draw=False):
     """st.plotly_chart with the manual drawing tools. When the sidebar switch '✏️ Drawing tools on all charts' is on, the chart gets the
     toolbar tools (line / path / shape / circle / eraser) and - for candle charts (ns, sym, df given) - the same drawing board as Chart
     analysis (trendline, ray, horizontal / vertical line, zone, channel, Fibonacci, measure, text) with drawings kept per ticker."""
     sel_kw = dict(on_select="rerun", selection_mode="points") if on_select else {}
     if drag_lines:                                  # live chart: SL / target lines can be dragged with the mouse
         sel_kw["config"] = {"displaylogo": False, "edits": {"shapePosition": True}}
-    if not draw_all_on():
+    if not (draw_all_on() or force_draw):
         ev = st.plotly_chart(to_line(fg) if line_on() else fg, key=key, **sel_kw, **STRETCH)
         if export:
             doc_btn(fg, key, info=info, table=table)
@@ -12435,6 +12435,19 @@ def rs_panel():
         st.rerun()
 
 
+def rs_params(name, schema):
+    out = {}
+    for key, label, default in schema:
+        k = f"rs_{slug(name)}_{key}"
+        if isinstance(default, str):
+            out[key] = w_txt(label, k, default)
+        elif isinstance(default, int):
+            out[key] = w_num(label, k, default, min_value=1)
+        else:
+            out[key] = w_num(label, k, float(default), min_value=0.001, step=0.01 if default < 1 else 0.5, format="%.3f")
+    return out
+
+
 def rs_results():
     R = rs_state()
     ss = st.session_state
@@ -12461,6 +12474,7 @@ def rs_results():
             tbl = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ not in ("_p", "_plan", "Probability of profit %")} for r in view])
             first = ["Ticker", "Pattern", "Bias", "Status", "Bars ago", "Event date (IST)", "Key level", "Close", "Close vs level %",
                      "Side (ratio)", "Entry", "Stop loss", "Target 1 (1.5R)"]
+            first = [c_ for c_ in first if c_ in tbl.columns]
             tbl = tbl[first + [c_ for c_ in tbl.columns if c_ not in first]]
             st.dataframe(tbl, hide_index=True, **STRETCH)
             downloads(tbl, "ratio_pattern_screener", "rs_dl")
@@ -12477,6 +12491,19 @@ def rs_results():
                 st.caption("The sidebar can hold a ratio of two plain tickers; this one nests a ratio / difference, so it cannot be applied - it can still be plotted below.")
             g1, g2 = st.columns([3, 1])
             mode = g2.radio("Charts", ["Choose", "One per ratio", "All matches"], key="rs_mode")
+            draw_on = g2.checkbox("✏️ Drawing tools (trendlines, channels, Fibonacci, zones…)", value=False, key="rs_draw_on",
+                                  help="Adds the drawing board and the toolbar drawing tools to the charts below.")
+            ind_on = g2.checkbox("📈 Indicators", value=False, key="rs_ind_on")
+            rs_sel = {}
+            if ind_on:
+                inds = g1.multiselect("Indicators to plot (on the ratio chart and on the numerator / denominator charts)", list(CA_IND.keys()), key="rs_inds")
+                if inds:
+                    with st.expander("Indicator settings", expanded=True):
+                        cols_ = st.columns(min(4, len(inds)))
+                        for i_, nm_ in enumerate(inds):
+                            with cols_[i_ % len(cols_)]:
+                                st.markdown(f"**{nm_}**")
+                                rs_sel[nm_] = rs_params(nm_, CA_IND[nm_][1]) if CA_IND[nm_][1] else {}
             indiv = g2.checkbox("Also show numerator & denominator charts", value=False, key="rs_indiv",
                                 help="Draws the numerator and denominator candlesticks (same candles as the ratio) under each ratio chart. Uses data already fetched - no extra requests.")
             if mode == "Choose":
@@ -12504,22 +12531,22 @@ def rs_results():
                     st.markdown(f"**Trade plan (ratio units)** - {pl['Side (ratio)']} · {pl['Entry type']} · entry **{pl['Entry']}** · stop **{pl['Stop loss']}** · "
                                 f"target 1 **{pl['Target 1 (1.5R)']}** · target 2 ({pl['_t2name']}) **{pl['_t2']}** · risk {pl['Risk']}. "
                                 "LONG ratio = buy the numerator / sell the denominator; SHORT = the reverse.")
-                fg = ca_figure(df, Ctx(df, cc["tf"], int(cc["P"]["k"])), 0, {}, f"{r['Ticker']} ({cc['tf']}) - {r['Pattern']}", r["Ticker"], cc["tf"],
+                fg = ca_figure(df, Ctx(df, cc["tf"], int(cc["P"]["k"])), 0, rs_sel, f"{r['Ticker']} ({cc['tf']}) - {r['Pattern']}", r["Ticker"], cc["tf"],
                                show_bars=max(120, int(cc["P"]["lookback"])), height=520, patterns=[r["_p"]])
                 if pl:
                     for yv, nm_, col_ in ((pl["Entry"], "Entry", "#4da3ff"), (pl["Stop loss"], "Stop", "#ff5252"), (pl["Target 1 (1.5R)"], "T1", "#00e676"),
                                           (pl["_t2"], "T2", "#00c853")):
                         fg.add_hline(y=yv, line_dash="dash", line_color=col_, line_width=1.2, annotation_text=f"{nm_} {yv}", annotation_position="right",
                                      row=1, col=1)
-                plot(fg, f"rs_ch_{n_}_{slug(r['Ticker'])}", ns="rs_", sym=r["Ticker"], df=df, tf=cc["tf"], k=int(cc["P"]["k"]))
+                plot(fg, f"rs_ch_{n_}_{slug(r['Ticker'])}", ns=f"rs{n_}_", sym=r["Ticker"], df=df, tf=cc["tf"], k=int(cc["P"]["k"]), force_draw=draw_on)
                 if indiv and r["Ticker"] in (R.get("legs") or {}):
                     dn_, dd_ = R["legs"][r["Ticker"]]
                     g_a, g_b = st.columns(2)
                     for box_, dfx, nm_, tg_ in ((g_a, dn_, r["Numerator"], "n"), (g_b, dd_, cc["den"], "d")):
                         with box_:
-                            fgx = ca_figure(dfx, Ctx(dfx, cc["tf"], int(cc["P"]["k"])), 0, {}, f"{'Numerator' if tg_ == 'n' else 'Denominator'}: {nm_}", nm_, cc["tf"],
+                            fgx = ca_figure(dfx, Ctx(dfx, cc["tf"], int(cc["P"]["k"])), 0, rs_sel, f"{'Numerator' if tg_ == 'n' else 'Denominator'}: {nm_}", nm_, cc["tf"],
                                             show_bars=max(120, int(cc["P"]["lookback"])), height=380)
-                            plot(fgx, f"rs_{tg_}_{n_}_{slug(r['Ticker'])}", ns=f"rs_{tg_}_", sym=nm_, df=dfx, tf=cc["tf"], k=int(cc["P"]["k"]))
+                            plot(fgx, f"rs_{tg_}_{n_}_{slug(r['Ticker'])}", ns=f"rs{tg_}{n_}_", sym=nm_, df=dfx, tf=cc["tf"], k=int(cc["P"]["k"]), force_draw=draw_on)
     if R["errs"]:
         with st.expander(f"{len(R['errs'])} tickers skipped"):
             st.write("\n".join(R["errs"][:80]))
